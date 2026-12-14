@@ -468,6 +468,53 @@ class GoogleDriveClient:
         """Execute strict JSON batch write/append (avoids comma/pipe escaping issues)."""
         self._batch_sheet_ops(sheet_id, [{"op": op, "range": cell_range, "data": [row_values]}])
 
+    @staticmethod
+    def _extract_req_id(text: str) -> str:
+        m = re.search(r"\breq(?:uest)?(?:\s*id)?\s*[:#-]?\s*([a-z0-9-]+)", text, flags=re.IGNORECASE)
+        return m.group(1).lower() if m else ""
+
+    @staticmethod
+    def _strip_sheet_parens(text: str) -> str:
+        stripped = re.sub(r"\s*\([^)]*\)", "", text or "")
+        return re.sub(r"\s+", " ", stripped).strip().lower()
+
+    @classmethod
+    def _sheet_rows_match(cls, existing_a: str, existing_b: str, target_a: str, target_b: str) -> bool:
+        ea, eb = existing_a.strip().lower(), existing_b.strip().lower()
+        ta, tb = target_a.strip().lower(), target_b.strip().lower()
+        if not (ea and eb and ta and tb):
+            return False
+        if ea == ta and eb == tb:
+            return True
+        if cls._strip_sheet_parens(ea) != cls._strip_sheet_parens(ta):
+            return False
+        if cls._strip_sheet_parens(eb) != cls._strip_sheet_parens(tb):
+            return False
+        req_existing = cls._extract_req_id(f"{existing_a} {existing_b}")
+        req_target = cls._extract_req_id(f"{target_a} {target_b}")
+        return not (req_existing and req_target and req_existing != req_target)
+
+    def _find_matching_sheet_row(
+        self,
+        existing_rows: list[list[str]],
+        header_row_num: int,
+        match_col_indices: tuple[int, int],
+        target_a: str,
+        target_b: str,
+    ) -> tuple[int, list[str]] | None:
+        """Return 1-based (row_num, row_cells) for exact or parenthetical-normalized match."""
+        idx_a, idx_b = match_col_indices
+        ta, tb = target_a.strip().lower(), target_b.strip().lower()
+        fuzzy_hit: tuple[int, list[str]] | None = None
+        for row_num, row in enumerate(existing_rows[1:], start=header_row_num + 1):
+            col_a = str(row[idx_a]) if len(row) > idx_a else ""
+            col_b = str(row[idx_b]) if len(row) > idx_b else ""
+            if col_a.strip().lower() == ta and col_b.strip().lower() == tb:
+                return row_num, row
+            if fuzzy_hit is None and self._sheet_rows_match(col_a, col_b, target_a, target_b):
+                fuzzy_hit = (row_num, row)
+        return fuzzy_hit
+
     def _upsert_sheet_row(
         self,
         sheet_id: str,
@@ -481,16 +528,25 @@ class GoogleDriveClient:
         """Update existing matching row in place or append cleanly (never overwrites unrelated columns)."""
         read_range = f"'{tab_name}'!{start_col}{header_row_num}:{end_col}250"
         existing = self._read_sheet_rows(sheet_id, read_range)
-        key_a = row_values[match_col_indices[0]].strip().lower()
-        key_b = row_values[match_col_indices[1]].strip().lower()
-
-        for idx, row in enumerate(existing[1:], start=header_row_num + 1):
-            col_a = str(row[match_col_indices[0]]).strip().lower() if len(row) > match_col_indices[0] else ""
-            col_b = str(row[match_col_indices[1]]).strip().lower() if len(row) > match_col_indices[1] else ""
-            if col_a == key_a and col_b == key_b:
-                target_range = f"'{tab_name}'!{start_col}{idx}:{end_col}{idx}"
-                self._batch_sheet_op(sheet_id, "write", target_range, row_values)
-                return f"updated:{target_range}"
+        idx_a, idx_b = match_col_indices
+        match = self._find_matching_sheet_row(
+            existing,
+            header_row_num,
+            match_col_indices,
+            row_values[idx_a],
+            row_values[idx_b],
+        )
+        if match is not None:
+            row_num, matched_row = match
+            # Preserve existing key labels so cross-tab FILTER() lookups remain aligned
+            write_row = list(row_values)
+            if len(matched_row) > idx_a and str(matched_row[idx_a]).strip():
+                write_row[idx_a] = str(matched_row[idx_a])
+            if len(matched_row) > idx_b and str(matched_row[idx_b]).strip():
+                write_row[idx_b] = str(matched_row[idx_b])
+            target_range = f"'{tab_name}'!{start_col}{row_num}:{end_col}{row_num}"
+            self._batch_sheet_op(sheet_id, "write", target_range, write_row)
+            return f"updated:{target_range}"
 
         append_range = f"'{tab_name}'!{start_col}{header_row_num}:{end_col}250"
         self._batch_sheet_op(sheet_id, "append", append_range, row_values)
@@ -594,27 +650,27 @@ class GoogleDriveClient:
                 self._batch_sheet_op(reports_id, "write", f"'{tab_name}'!A1:I1", tmpl_headers[0])
 
         existing_daily = self._read_sheet_rows(reports_id, f"'{tab_name}'!A1:H200")
-        index_by_key: dict[tuple[str, str], int] = {}
-        for idx, row in enumerate(existing_daily[1:], start=2):
-            r_comp = str(row[0]).strip().lower() if len(row) > 0 else ""
-            r_title = str(row[1]).strip().lower() if len(row) > 1 else ""
-            if r_comp and r_title:
-                index_by_key[(r_comp, r_title)] = idx
-
         next_row = max(2, len(existing_daily) + 1)
         ops: list[dict[str, Any]] = []
         actions: list[str] = []
         for cols_ah in prepared:
-            key = (cols_ah[0].strip().lower(), cols_ah[1].strip().lower())
-            matched_row_num = index_by_key.get(key)
-            if matched_row_num is not None:
+            match = self._find_matching_sheet_row(existing_daily, 1, (0, 1), cols_ah[0], cols_ah[1])
+            if match is not None:
+                matched_row_num, matched_row = match
+                write_cols = list(cols_ah)
+                if len(matched_row) > 0 and str(matched_row[0]).strip():
+                    write_cols[0] = str(matched_row[0])
+                if len(matched_row) > 1 and str(matched_row[1]).strip():
+                    write_cols[1] = str(matched_row[1])
                 rng = f"'{tab_name}'!A{matched_row_num}:H{matched_row_num}"
-                ops.append({"op": "write", "range": rng, "data": [cols_ah]})
+                ops.append({"op": "write", "range": rng, "data": [write_cols]})
                 actions.append(f"updated:{rng}")
             else:
                 formula_row = next_row
                 next_row += 1
-                index_by_key[key] = formula_row
+                while len(existing_daily) < formula_row - 1:
+                    existing_daily.append([])
+                existing_daily.append(list(cols_ah))
                 rng = f"'{tab_name}'!A{formula_row}:I{formula_row}"
                 lookup_formula = (
                     f'=IF(A{formula_row}="", "", '

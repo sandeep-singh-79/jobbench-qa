@@ -1188,7 +1188,11 @@ def run_sync(
         if candidate_audit.exists():
             audit_path = candidate_audit
 
-    company_slug = sanitize_slug(str(job["company"]))
+    company_slug = (
+        cv_path.parent.name
+        if cv_path.parent.parent.parent == staging_root
+        else sanitize_slug(str(job["company"]))
+    )
     date_folder = cv_path.parent.parent.name if cv_path.parent.parent else today_date_str()
     drive_folder_rel = f"job_applications/{date_folder}/{company_slug}/"
 

@@ -368,3 +368,105 @@ def test_upload_application_artifacts_reuses_identical_and_updates_changed(tmp_p
     assert res["cover_letter_url"] == "https://drive.google.com/file/d/cl-existing-id/view"
     assert not any(c[:3] == ["gdrive", "mutate", "upload"] for c in cmds)
     assert any(c[:4] == ["gdrive", "mutate", "update", "cl-existing-id"] for c in cmds)
+
+
+def test_sheet_row_matching_ignores_parentheticals_and_guards_reqs(tmp_path: Path, monkeypatch) -> None:
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.app.dry_run = False
+    monkeypatch.setenv("GSHEET_REPORTS_ID", "reports-sheet-match")
+
+    batch_ops: list[dict] = []
+
+    def fake_run_cli(self, cmd: list[str]) -> str:
+        if cmd[:3] == ["gsheets", "readonly", "list-sheets"]:
+            from src.gdrive_client import format_report_tab_name
+
+            return json.dumps([{"id": 1, "title": "Tracker Sync"}, {"id": 2, "title": format_report_tab_name()}])
+        if cmd[:3] == ["gsheets", "readonly", "read"]:
+            rng = cmd[4]
+            if "Tracker Sync" in rng:
+                return json.dumps(
+                    [
+                        ["Job Title", "Company", "Location", "Portal", "Status", "Date", "Notes", "Action"],
+                        [
+                            "AVP, Quality Engineering (QE) Automation Architect",
+                            "Synchrony (Synchrony International Services)",
+                            "Delhi",
+                            "Foundit",
+                            "Ready to Apply",
+                            "Dec 14, 2026",
+                            "Notes",
+                            "Apply",
+                        ],
+                        [
+                            "Quality Automation Specialist (AVP)",
+                            "NatWest Group (National Westminster Bank PLC — Req R-00284531)",
+                            "Gurugram",
+                            "Direct",
+                            "Ready to Apply",
+                            "Dec 14, 2026",
+                            "Other req",
+                            "Apply",
+                        ],
+                    ]
+                )
+            return json.dumps(
+                [
+                    ["Company Name", "Job Title", "Location", "Source", "Salary", "Posted", "Link", "Flags", "Status"],
+                    [
+                        "Synchrony (Synchrony International Services)",
+                        "AVP, Quality Engineering (QE) Automation Architect",
+                        "Delhi",
+                        "Foundit",
+                        "Undisclosed",
+                        "2026-12-10",
+                        "https://example.com",
+                        "Active",
+                        "Ready to Apply",
+                    ],
+                ]
+            )
+        if cmd[:3] == ["gsheets", "mutate", "batch"]:
+            payload_file = Path(cmd[cmd.index("-f") + 1])
+            batch_ops.extend(json.loads(payload_file.read_text(encoding="utf-8")))
+            return "{}"
+        return "{}"
+
+    monkeypatch.setattr(GoogleDriveClient, "_run_cli", fake_run_cli)
+    drive = GoogleDriveClient(cfg, dry_run=False)
+
+    # Synchrony with extra "(L11)" in title matches Row 2 cleanly and preserves original labels
+    res_sync = drive.sync_reports_workbook(
+        {
+            "title": "AVP, Quality Engineering (QE) Automation Architect (L11)",
+            "company": "Synchrony",
+            "location": "Delhi",
+            "work_mode": "Delhi",
+            "portal": "foundit",
+            "url": "https://example.com/sync",
+            "fit_score": 8.0,
+            "status": "applied",
+        },
+        "job_applications/2026-12-14/Synchrony/",
+    )
+    assert res_sync["tracker_sync_action"] == "updated:'Tracker Sync'!A2:H2"
+    assert res_sync["daily_action"].startswith("updated:")
+    assert batch_ops[0]["data"][0][0] == "AVP, Quality Engineering (QE) Automation Architect"
+    assert batch_ops[0]["data"][0][1] == "Synchrony (Synchrony International Services)"
+    assert batch_ops[0]["data"][0][4] == "Applied"
+
+    # Distinct Req ID on same base company & title must NOT overwrite existing row
+    res_other_req = drive.sync_reports_workbook(
+        {
+            "title": "Quality Automation Specialist (AVP)",
+            "company": "NatWest Group (Req R-00287678)",
+            "location": "Gurugram",
+            "work_mode": "Gurugram",
+            "portal": "direct_ats",
+            "url": "https://example.com/nw2",
+            "fit_score": 7.5,
+            "status": "applied",
+        },
+        "job_applications/2026-12-14/NatWest_Group/",
+    )
+    assert res_other_req["tracker_sync_action"].startswith("appended:")
