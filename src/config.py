@@ -167,6 +167,7 @@ class WebUISection(BaseModel):
 class StorageSection(BaseModel):
     db_path: str = "data/state.db"
     staging_dir: str = "staging"
+    log_file: str = "data/logs/events.jsonl"
     credentials_file: str = "config/credentials.local.yaml"
     memory_file: str = "MEMORY.md"
     user_file: str = "USER.md"

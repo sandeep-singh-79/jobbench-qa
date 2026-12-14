@@ -507,6 +507,47 @@ class StateDB:
                 "recent": recent,
             }
 
+    def query_telemetry(
+        self,
+        *,
+        job_id: int | None = None,
+        step: str | None = None,
+        provider: str | None = None,
+        tier: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Filterable telemetry query using parameterized SQL."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if job_id is not None:
+            clauses.append("job_id = ?")
+            params.append(job_id)
+        if step:
+            clauses.append("step = ?")
+            params.append(step)
+        if provider:
+            clauses.append("provider = ?")
+            params.append(provider)
+        if tier:
+            clauses.append("tier = ?")
+            params.append(tier)
+        if date_from:
+            clauses.append("substr(created_at, 1, 10) >= ?")
+            params.append(date_from)
+        if date_to:
+            clauses.append("substr(created_at, 1, 10) <= ?")
+            params.append(date_to)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(limit, 1000)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM token_telemetry {where} ORDER BY id DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def get_today_snapshot(self) -> dict[str, Any]:
         today_prefix = today_date_str()
         with self._connect() as conn:

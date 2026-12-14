@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import csv
+import io
+import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from src.config import (
@@ -44,6 +47,7 @@ from src.pipeline import (
 )
 from src.scrapers.base import validate_scrape_target
 from src.scrapers.ego_lite import EgoLiteScraper
+from src.telemetry_logger import get_subtask_logger
 from src.web.schemas import (
     ConfigUpdateRequest,
     DecisionRequest,
@@ -128,6 +132,106 @@ def create_app(
         ctx = get_ctx()
         safe_limit = max(1, min(limit, 50))
         return {"step_runs": ctx.db.get_recent_step_runs(limit=safe_limit)}
+
+    @app.get("/api/budget")
+    def api_budget(job_id: int | None = None) -> dict[str, Any]:
+        ctx = get_ctx()
+        payload = ctx.db.get_budget_status(ctx.cfg.budget)
+        if job_id is not None:
+            payload["job_usage"] = ctx.db.get_job_token_usage(job_id)
+        return payload
+
+    @app.get("/api/telemetry")
+    def api_telemetry(
+        job_id: int | None = None,
+        step: str | None = None,
+        provider: str | None = None,
+        tier: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        event: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        ctx = get_ctx()
+        safe_limit = max(1, min(limit, 500))
+        rows = ctx.db.query_telemetry(
+            job_id=job_id,
+            step=step or None,
+            provider=provider or None,
+            tier=tier or None,
+            date_from=date_from or None,
+            date_to=date_to or None,
+            limit=safe_limit,
+        )
+        events = get_subtask_logger(ctx.cfg.storage.log_file).read_events(
+            job_id=job_id,
+            step=step or None,
+            event=event or None,
+            limit=safe_limit,
+        )
+        return {
+            "summary": ctx.db.get_telemetry_summary(),
+            "budget": ctx.db.get_budget_status(ctx.cfg.budget),
+            "rows": rows,
+            "events": events,
+        }
+
+    @app.get("/api/telemetry/export")
+    def api_telemetry_export(
+        format: Literal["csv", "jsonl"] = "csv",
+        source: Literal["telemetry", "events"] = "telemetry",
+        job_id: int | None = None,
+        step: str | None = None,
+        provider: str | None = None,
+        tier: str | None = None,
+        event: str | None = None,
+        limit: int = 500,
+    ) -> Response:
+        ctx = get_ctx()
+        safe_limit = max(1, min(limit, 1000))
+        if source == "events":
+            records = get_subtask_logger(ctx.cfg.storage.log_file).read_events(
+                job_id=job_id, step=step or None, event=event or None, limit=safe_limit
+            )
+            filename_base = "subtask_events"
+        else:
+            records = ctx.db.query_telemetry(
+                job_id=job_id,
+                step=step or None,
+                provider=provider or None,
+                tier=tier or None,
+                limit=safe_limit,
+            )
+            filename_base = "token_telemetry"
+
+        if format == "jsonl":
+            body = "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + ("\n" if records else "")
+            return Response(
+                content=body,
+                media_type="application/x-ndjson",
+                headers={"Content-Disposition": f'attachment; filename="{filename_base}.jsonl"'},
+            )
+
+        buf = io.StringIO()
+        if records:
+            flat_records: list[dict[str, Any]] = []
+            for r in records:
+                flat = dict(r)
+                if isinstance(flat.get("details"), dict):
+                    flat["details"] = json.dumps(flat["details"], ensure_ascii=False)
+                for k, v in flat.items():
+                    if isinstance(v, str) and v.startswith(("=", "+", "-", "@", "\t", "\r")):
+                        flat[k] = "'" + v
+                flat_records.append(flat)
+            fieldnames = list(flat_records[0].keys())
+            writer = csv.DictWriter(buf, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(flat_records)
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="{filename_base}.csv"'},
+        )
 
     @app.get("/api/jobs/{job_id}")
     def api_get_job(job_id: int) -> dict[str, Any]:

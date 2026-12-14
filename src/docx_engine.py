@@ -15,6 +15,7 @@ from src.llm_router import LLMRouter, parse_llm_json
 from src.permissions import assert_permitted
 from src.scrapers.base import wrap_untrusted_jd
 from src.state_db import StateDB, today_date_str
+from src.telemetry_logger import get_subtask_logger
 
 SECTION_HEADINGS = (
     "PROFESSIONAL SUMMARY",
@@ -296,6 +297,13 @@ def generate_staged_documents(
         combined_text,
         banned_phrases=cfg.review_gate.banned_phrases,
         forbidden_terms=forbidden_terms,
+    )
+    get_subtask_logger(cfg.storage.log_file).log(
+        "docx_lint",
+        step="generate",
+        status="ok" if lint["passed"] else "failed",
+        job_id=int(job["id"]) if job.get("id") else None,
+        details={"archetype": archetype, **lint},
     )
 
     if db is not None and job.get("id"):

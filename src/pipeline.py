@@ -37,6 +37,7 @@ from src.scrapers.base import (
 from src.scrapers.bs4_scraper import Bs4Scraper
 from src.scrapers.ego_lite import EgoLiteScraper
 from src.state_db import StateDB, make_dedup_key, today_date_str
+from src.telemetry_logger import get_subtask_logger
 
 PHASE_B_ELIGIBLE_STATUSES = frozenset({"approved", "drafted", "review_failed", "ready_to_sync"})
 
@@ -291,6 +292,20 @@ def run_discover(
         }
     )
     db.log_step_run("discover", "ok", f"Score {fit_score}/10 | {verdict}", job_id=job_id)
+    get_subtask_logger(cfg.storage.log_file).log(
+        "scrape_sanitize",
+        step="discover",
+        status="ok",
+        job_id=job_id,
+        details={
+            "portal": scraped.portal,
+            "driver": scraped.driver_used,
+            "verification": scraped.verification_status,
+            "redacted_directives": "[REDACTED_UNTRUSTED_DIRECTIVE]" in scraped.jd_text,
+            "fit_score": fit_score,
+            "ats_collision": ats_collision,
+        },
+    )
 
     return {
         "job_id": job_id,
@@ -503,6 +518,18 @@ def run_review(
         f"Loop {final['loop_number']} score={final['score']}/10",
         job_id=job_id,
     )
+    get_subtask_logger(cfg.storage.log_file).log(
+        "redteam_gate",
+        step="review",
+        status="ok" if final["passed"] else "blocked",
+        job_id=job_id,
+        details={
+            "loops_count": len(loops_executed),
+            "final_score": final["score"],
+            "passed": final["passed"],
+            "advisor_escalated": any(lp["advisor_escalated"] for lp in loops_executed),
+        },
+    )
     auto_sync_res = None
     if final["passed"] and drive is not None and cfg.google_drive.auto_sync_on_pass:
         try:
@@ -578,6 +605,17 @@ def run_sync(
                 fpath.unlink(missing_ok=True)
 
     db.log_step_run("sync", "ok", f"Synced to {uploads['folder_url']}", job_id=job_id)
+    get_subtask_logger(cfg.storage.log_file).log(
+        "drive_sync",
+        step="sync",
+        status="ok",
+        job_id=job_id,
+        details={
+            "folder_url": uploads["folder_url"],
+            "tracker_synced": bool(tracker_res.get("synced")),
+            "reports_synced": bool(reports_res and reports_res.get("synced")),
+        },
+    )
     return {
         "job_id": job_id,
         "uploads": uploads,
@@ -607,4 +645,11 @@ def run_prefill(
     )
     db.update_job_fields(job_id, status="prefilled_awaiting_submit")
     db.log_step_run("prefill", "ok", res["message"], job_id=job_id)
+    get_subtask_logger(cfg.storage.log_file).log(
+        "portal_prefill",
+        step="prefill",
+        status="ok",
+        job_id=job_id,
+        details={"portal": job.get("portal"), "submitted": res.get("submitted", False)},
+    )
     return res

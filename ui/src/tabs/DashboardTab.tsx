@@ -1,5 +1,6 @@
-import React from "react";
-import { Activity, ArrowUpRight, CheckCircle2, Cpu, Play, RefreshCw, Sparkles } from "lucide-react";
+import React, { useCallback, useEffect, useState } from "react";
+import { Activity, ArrowUpRight, CheckCircle2, Cpu, Download, Play, RefreshCw, Sparkles } from "lucide-react";
+import { api } from "../api";
 
 interface Props {
   dashboard: any;
@@ -18,18 +19,41 @@ export const DashboardTab: React.FC<Props> = ({
   busy,
   onNavigateTab,
 }) => {
+  const today = dashboard?.today || {};
+  const funnel = dashboard?.funnel || {};
+  const telemetry = dashboard?.telemetry || {};
+  const providers = dashboard?.providers || {};
+  const setup = dashboard?.setup_checklist || {};
+  const budget = dashboard?.budget || {};
+  const cum = telemetry.cumulative || {};
+  const todayTok = telemetry.today || {};
+
+  const [stepFilter, setStepFilter] = useState("");
+  const [eventFilter, setEventFilter] = useState("");
+  const [filteredEvents, setFilteredEvents] = useState<any[]>([]);
+
+  const loadFilteredLogs = useCallback(async () => {
+    try {
+      const res = await api.getTelemetry({
+        step: stepFilter || undefined,
+        event: eventFilter || undefined,
+        limit: 12,
+      });
+      setFilteredEvents(res.events || []);
+    } catch {
+      setFilteredEvents([]);
+    }
+  }, [stepFilter, eventFilter]);
+
+  useEffect(() => {
+    if (dashboard) {
+      loadFilteredLogs();
+    }
+  }, [dashboard, loadFilteredLogs]);
+
   if (!dashboard) {
     return <div className="p-8 text-slate-400">Loading pipeline telemetry...</div>;
   }
-
-  const today = dashboard.today || {};
-  const funnel = dashboard.funnel || {};
-  const telemetry = dashboard.telemetry || {};
-  const providers = dashboard.providers || {};
-  const setup = dashboard.setup_checklist || {};
-  const budget = dashboard.budget || {};
-  const cum = telemetry.cumulative || {};
-  const todayTok = telemetry.today || {};
 
   return (
     <div className="space-y-6">
@@ -324,6 +348,74 @@ export const DashboardTab: React.FC<Props> = ({
             ))}
           </div>
         </div>
+      </div>
+
+      {/* Compact Sub-Task Logs & Telemetry Export */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 text-xs space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="font-semibold text-white">High-Value Sub-Task Logs &amp; Telemetry Export</div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={stepFilter}
+              onChange={(e) => setStepFilter(e.target.value)}
+              className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200"
+            >
+              <option value="">All Steps</option>
+              <option value="discover">discover</option>
+              <option value="generate">generate</option>
+              <option value="review">review</option>
+              <option value="escalate">escalate</option>
+              <option value="sync">sync</option>
+              <option value="prefill">prefill</option>
+            </select>
+            <select
+              value={eventFilter}
+              onChange={(e) => setEventFilter(e.target.value)}
+              className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200"
+            >
+              <option value="">All Events</option>
+              <option value="llm_call">llm_call</option>
+              <option value="budget_event">budget_event</option>
+              <option value="scrape_sanitize">scrape_sanitize</option>
+              <option value="docx_lint">docx_lint</option>
+              <option value="redteam_gate">redteam_gate</option>
+              <option value="drive_sync">drive_sync</option>
+              <option value="portal_prefill">portal_prefill</option>
+            </select>
+            <a
+              href={`/api/telemetry/export?format=csv&source=telemetry${stepFilter ? `&step=${encodeURIComponent(stepFilter)}` : ""}`}
+              className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 font-medium text-slate-200 hover:bg-slate-700"
+            >
+              <Download className="h-3 w-3" /> Telemetry CSV
+            </a>
+            <a
+              href={`/api/telemetry/export?format=jsonl&source=events${stepFilter ? `&step=${encodeURIComponent(stepFilter)}` : ""}${eventFilter ? `&event=${encodeURIComponent(eventFilter)}` : ""}`}
+              className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 font-medium text-slate-200 hover:bg-slate-700"
+            >
+              <Download className="h-3 w-3" /> Events JSONL
+            </a>
+          </div>
+        </div>
+
+        {filteredEvents.length === 0 ? (
+          <div className="text-slate-500">No high-value JSONL sub-task events logged for this filter yet.</div>
+        ) : (
+          <div className="max-h-48 space-y-1 overflow-auto">
+            {filteredEvents.map((ev, i) => (
+              <div key={i} className="flex flex-wrap items-center justify-between gap-2 rounded bg-slate-950/70 px-3 py-1.5">
+                <div className="truncate">
+                  <span className="font-mono font-semibold text-sky-300">{ev.event}</span>
+                  <span className="ml-2 text-slate-400">
+                    [{ev.step}
+                    {ev.job_id ? ` #${ev.job_id}` : ""}]
+                  </span>
+                  <span className="ml-2 font-mono text-[11px] text-slate-300">{JSON.stringify(ev.details)}</span>
+                </div>
+                <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">{ev.status}</span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

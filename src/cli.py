@@ -30,6 +30,7 @@ from src.pipeline import (
 )
 from src.scrapers.base import validate_scrape_target
 from src.scrapers.ego_lite import EgoLiteScraper
+from src.telemetry_logger import get_subtask_logger
 
 app = typer.Typer(help="Agentic Job Search & Application Operations CLI")
 console = Console()
@@ -210,6 +211,81 @@ def prefill(
     ctx = build_runtime(config_path, dry_run)
     result = run_prefill(job_id=job_id, cfg=ctx.cfg, db=ctx.db, dry_run=ctx.cfg.app.dry_run)
     console.print_json(json.dumps(result))
+
+
+@app.command()
+def telemetry(
+    job_id: Annotated[int | None, typer.Option("--job-id", help="Filter by SQLite job ID")] = None,
+    step: Annotated[str | None, typer.Option("--step", help="Filter by pipeline step")] = None,
+    provider: Annotated[str | None, typer.Option("--provider", help="Filter by provider name")] = None,
+    event: Annotated[str | None, typer.Option("--event", help="Filter JSONL sub-task event name")] = None,
+    limit: Annotated[int, typer.Option("--limit", help="Max rows to show")] = 25,
+    export: Annotated[Path | None, typer.Option("--export", help="Optional .csv or .jsonl export path")] = None,
+    config_path: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Inspect budget spend, token telemetry, and high-value JSONL sub-task logs."""
+    import csv
+
+    ctx = build_runtime(config_path, dry_run=False)
+    budget = ctx.db.get_budget_status(ctx.cfg.budget)
+    rows = ctx.db.query_telemetry(job_id=job_id, step=step, provider=provider, limit=limit)
+    events = get_subtask_logger(ctx.cfg.storage.log_file).read_events(
+        job_id=job_id, step=step, event=event, limit=limit
+    )
+
+    console.print(
+        f"[bold]Budget:[/bold] Today=${budget['today_usd']:.4f}/${budget['daily_usd_cap']:.2f} "
+        f"({budget['daily_pct']}%) | Month=${budget['month_usd']:.4f}/${budget['monthly_usd_cap']:.2f} "
+        f"({budget['monthly_pct']}%)"
+    )
+
+    tbl = Table(title=f"Recent Token Telemetry ({len(rows)} rows)")
+    tbl.add_column("ID")
+    tbl.add_column("Step")
+    tbl.add_column("Provider / Model")
+    tbl.add_column("Tokens (in/out)")
+    tbl.add_column("Cost ($)")
+    tbl.add_column("Status")
+    for r in rows:
+        tbl.add_row(
+            str(r["id"]),
+            f"{r['step']} ({r['tier']})",
+            f"{r['provider']}/{r['model']}",
+            f"{r['input_tokens']}/{r['output_tokens']}",
+            f"${float(r.get('cost_usd', 0.0)):.4f}",
+            str(r["status"]),
+        )
+    console.print(tbl)
+
+    ev_tbl = Table(title=f"High-Value Sub-Task Events ({len(events)} events)")
+    ev_tbl.add_column("Time")
+    ev_tbl.add_column("Event")
+    ev_tbl.add_column("Step")
+    ev_tbl.add_column("Job")
+    ev_tbl.add_column("Status")
+    ev_tbl.add_column("Details")
+    for ev in events:
+        ev_tbl.add_row(
+            str(ev.get("ts", ""))[:19],
+            str(ev.get("event", "")),
+            str(ev.get("step", "")),
+            str(ev.get("job_id") or "-"),
+            str(ev.get("status", "")),
+            json.dumps(ev.get("details", {}))[:80],
+        )
+    console.print(ev_tbl)
+
+    if export is not None:
+        export.parent.mkdir(parents=True, exist_ok=True)
+        if export.suffix.lower() == ".jsonl":
+            export.write_text("\n".join(json.dumps(r) for r in rows) + ("\n" if rows else ""), encoding="utf-8")
+        else:
+            with open(export, "w", newline="", encoding="utf-8") as fh:
+                if rows:
+                    writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+                    writer.writeheader()
+                    writer.writerows(rows)
+        console.print(f"[green]Exported {len(rows)} telemetry rows to {export}[/green]")
 
 
 @app.command()

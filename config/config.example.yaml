@@ -14,6 +14,7 @@ web_ui:
 storage:
   db_path: "data/state.db"
   staging_dir: "staging"
+  log_file: "data/logs/events.jsonl"
   credentials_file: "config/credentials.local.yaml"   # Optional gitignored local-only creds (or use .env)
   memory_file: "MEMORY.md"
   user_file: "USER.md"

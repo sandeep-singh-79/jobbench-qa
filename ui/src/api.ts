@@ -69,6 +69,16 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getDashboard: () => req<any>("/api/dashboard"),
+  getBudget: (jobId?: number) => req<any>(jobId ? `/api/budget?job_id=${jobId}` : "/api/budget"),
+  getTelemetry: (params?: { step?: string; provider?: string; event?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.step) qs.set("step", params.step);
+    if (params?.provider) qs.set("provider", params.provider);
+    if (params?.event) qs.set("event", params.event);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const q = qs.toString();
+    return req<any>(q ? `/api/telemetry?${q}` : "/api/telemetry");
+  },
   getActivity: (limit = 10) => req<{ step_runs: StepRunRecord[] }>(`/api/activity?limit=${limit}`),
   getJobs: (status?: string) => req<{ jobs: JobRecord[] }>(status ? `/api/jobs?status=${status}` : "/api/jobs"),
   getJobDetail: (id: number) => req<any>(`/api/jobs/${id}`),

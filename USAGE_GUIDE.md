@@ -47,6 +47,7 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
 - **Today's Snapshot & Activity Trail:** Tracks roles discovered today, pending human approvals, drafts currently in recruiter review, jobs synced today, and a live **Recent Stage Activity Trail** backed by `GET /api/activity`.
 - **Pipeline Funnel & Analytics:** Shows `Applied`, `Ready to Apply`, `Decision Pending`, `Discarded`, work-mode split (`Remote`, `Gurugram`, `Delhi`, `Noida`), and channel yield.
 - **Provider Health & Budget / Token Burn:** Displays live provider readiness, **Daily & Monthly USD Spend** progress bars (`WITHIN BUDGET` / `SOFT DOWNGRADE ACTIVE` at ≥80% / `HARD CAP REACHED` at 100%), and token/cost burn broken down by step and tier (`worker` vs. `advisor`).
+- **High-Value Sub-Task Logs & Telemetry Export:** Filterable JSONL sub-task event viewer (`llm_call`, `budget_event`, `scrape_sanitize`, `docx_lint`, `redteam_gate`, `drive_sync`, `portal_prefill`) stored in `data/logs/events.jsonl` (`chmod 600`, rotating), with one-click **Telemetry CSV** and **Events JSONL** downloads (or via `.venv/bin/python -m src.cli telemetry --export out.csv`).
 - **Quick-Run Controls:** Trigger **Run Phase A Discovery** or **Run Full Pipeline (Sample)** with live per-stage progression.
 
 ---

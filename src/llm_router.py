@@ -14,6 +14,7 @@ import httpx
 
 from src.config import AppConfig, BudgetConfig, ProviderConfig, load_env_dict
 from src.state_db import StateDB
+from src.telemetry_logger import get_subtask_logger
 
 
 class BudgetExceededError(RuntimeError):
@@ -191,6 +192,7 @@ class LLMRouter:
         self.dry_run = cfg.app.dry_run if dry_run is None else dry_run
         self.env = load_env_dict(env_path)
         self.http_caller = http_caller
+        self.logger = get_subtask_logger(cfg.storage.log_file)
 
     def resolve_chain(self, step: str, tier_override: str | None = None) -> tuple[str, list[str], int, float]:
         """Return (tier, ordered_model_refs, max_tokens, temperature)."""
@@ -241,6 +243,23 @@ class LLMRouter:
                 latency_ms=latency,
                 job_id=job_id,
             )
+        self.logger.log(
+            "llm_call",
+            step=step,
+            status="ok",
+            job_id=job_id,
+            details={
+                "tier": tier,
+                "provider": provider,
+                "model": model,
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "cost_usd": cost,
+                "fallback_used": fallback_used,
+                "budget_downgraded": budget_downgraded,
+                "latency_ms": latency,
+            },
+        )
         return LLMResult(
             content=text,
             provider=provider,
@@ -268,19 +287,28 @@ class LLMRouter:
 
         status = self.db.get_budget_status(self.cfg.budget)
         if status["hard_cap_reached"]:
-            raise BudgetExceededError(
+            msg = (
                 f"Budget hard cap reached (today=${status['today_usd']:.2f}/${status['daily_usd_cap']:.2f}, "
                 f"month=${status['month_usd']:.2f}/${status['monthly_usd_cap']:.2f})."
             )
+            self.logger.log("budget_event", step=step, status="blocked", job_id=job_id, details={"reason": msg})
+            raise BudgetExceededError(msg)
         if job_id is not None and self.cfg.budget.max_tokens_per_job > 0:
             usage = self.db.get_job_token_usage(job_id)
             if usage["tokens"] >= self.cfg.budget.max_tokens_per_job:
-                raise BudgetExceededError(
-                    f"Per-job token cap reached for job #{job_id} ({usage['tokens']}/{self.cfg.budget.max_tokens_per_job})."
-                )
+                msg = f"Per-job token cap reached for job #{job_id} ({usage['tokens']}/{self.cfg.budget.max_tokens_per_job})."
+                self.logger.log("budget_event", step=step, status="blocked", job_id=job_id, details={"reason": msg})
+                raise BudgetExceededError(msg)
         if status["soft_downgrade_active"]:
             downgrade_chain = [self.cfg.budget.downgrade_model, *self.cfg.budget.downgrade_fallback_chain]
             deduped = [m for i, m in enumerate(downgrade_chain) if m and m not in downgrade_chain[:i]]
+            self.logger.log(
+                "budget_event",
+                step=step,
+                status="soft_downgrade",
+                job_id=job_id,
+                details={"today_usd": status["today_usd"], "downgrade_model": self.cfg.budget.downgrade_model},
+            )
             return deduped or chain, True
         return chain, False
 
