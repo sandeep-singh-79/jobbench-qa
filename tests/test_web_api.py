@@ -147,3 +147,46 @@ def test_in_app_credentials_and_dynamic_portals(tmp_path: Path):
     del_portal = client.delete("/api/portals/instahyre")
     assert del_portal.status_code == 200
     assert "instahyre" not in del_portal.json()["config"]["portals"]
+
+
+def test_provider_api_keys_vault_crud(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    cfg_copy = tmp_path / "config.yaml"
+    shutil.copy(EXAMPLE_CONFIG_PATH, cfg_copy)
+    env_file = tmp_path / ".env"
+    env_file.write_text("GSHEET_TRACKER_ID=keep-me\n", encoding="utf-8")
+
+    app = create_app(
+        config_path=cfg_copy,
+        dry_run=True,
+        db_path_override=tmp_path / "prov_test.db",
+        env_path_override=env_file,
+    )
+    client = TestClient(app)
+
+    save_res = client.put(
+        "/api/providers/keys",
+        json={"provider": "anthropic", "api_key": "sk-ant-secret-value-123"},
+    )
+    assert save_res.status_code == 200
+    assert "sk-ant-secret-value-123" not in save_res.text
+    assert save_res.json()["provider_health"]["anthropic"]["key_status"] == "SET"
+    assert save_res.json()["provider_health"]["anthropic"]["ready"] is True
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    # Existing .env entries remain intact
+    env_text = env_file.read_text(encoding="utf-8")
+    assert "GSHEET_TRACKER_ID=keep-me" in env_text
+    assert "ANTHROPIC_API_KEY=sk-ant-secret-value-123" in env_text
+
+    # Dry-run test succeeds without leaking key
+    verify_res = client.post("/api/providers/anthropic/test")
+    assert verify_res.status_code == 200
+    assert "sk-ant-secret-value-123" not in verify_res.text
+    assert verify_res.json()["ok"] is True
+    assert verify_res.json()["status"] == "dry_run_ok"
+
+    # Deleting removes only that key and keeps GSHEET_TRACKER_ID
+    del_res = client.delete("/api/providers/keys/anthropic")
+    assert del_res.status_code == 200
+    assert "GSHEET_TRACKER_ID=keep-me" in env_file.read_text(encoding="utf-8")
+    assert "ANTHROPIC_API_KEY" not in env_file.read_text(encoding="utf-8")

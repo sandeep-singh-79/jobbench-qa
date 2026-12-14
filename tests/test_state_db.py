@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.state_db import StateDB
+from src.state_db import StateDB, today_date_str
 
 
 def test_sqlite_dedup_and_analytics(tmp_path: Path):
@@ -96,3 +96,45 @@ def test_channel_yield_categorization_and_hierarchy(tmp_path: Path):
     assert {"Instahyre Direct", "Zyoin", "Scaling Theory"} <= sub_names
     career_subs = {s["name"] for s in by_cat["Company Career Pages"]["subchannels"]}
     assert "jobs.natwestgroup.com" in career_subs
+
+
+def test_snapshot_separates_total_identified_from_identified_today(tmp_path: Path):
+    db = StateDB(tmp_path / "dates.db")
+    today = today_date_str()
+    # Historical imported row logged on Dec 2, 2026 (should NOT count toward identified_today)
+    db.upsert_job(
+        {
+            "company": "OldCorp",
+            "title": "QA Lead",
+            "posted_date": "Dec 2, 2026",
+            "verification_status": "Imported from Tracker",
+            "status": "applied",
+        }
+    )
+    # Historical imported row logged today (counts toward BOTH total and today)
+    db.upsert_job(
+        {
+            "company": "TodayImported",
+            "title": "Test Architect",
+            "posted_date": today,
+            "verification_status": "Imported from Tracker",
+            "status": "discovered",
+            "verdict": "Apply (High Priority)",
+        }
+    )
+    # Live discovered row today (counts toward BOTH total and today)
+    db.upsert_job(
+        {
+            "company": "LiveDiscovered",
+            "title": "Principal SDET",
+            "posted_date": today,
+            "verification_status": "Active",
+            "status": "discovered",
+            "verdict": "Apply (High Priority)",
+        }
+    )
+
+    snap = db.get_today_snapshot()
+    assert snap["total_identified"] == 3
+    assert snap["identified_today"] == 2
+    assert snap["discovered_today"] == 2

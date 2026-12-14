@@ -50,6 +50,11 @@ class PortalCredentialsRequest(BaseModel):
     password: str = Field(min_length=1, max_length=512)
 
 
+class ProviderKeyRequest(BaseModel):
+    provider: str = Field(min_length=1, max_length=64)
+    api_key: str = Field(min_length=1, max_length=512)
+
+
 class PortalUpsertRequest(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     driver: Literal["ego-lite", "bs4"] = "bs4"

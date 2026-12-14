@@ -19,10 +19,13 @@ from src.config import (
     check_provider_health,
     delete_portal_config,
     delete_portal_credentials,
+    delete_provider_api_key,
     ensure_within_dir,
     redact_config_for_ui,
     resolve_path,
     save_portal_credentials,
+    save_provider_api_key,
+    test_provider_key,
     upsert_portal_config,
 )
 from src.docx_engine import (
@@ -53,6 +56,7 @@ from src.web.schemas import (
     GenerateRequest,
     PortalCredentialsRequest,
     PortalUpsertRequest,
+    ProviderKeyRequest,
     ReviewRequest,
 )
 
@@ -61,6 +65,7 @@ def create_app(
     config_path: Path | None = None,
     dry_run: bool = False,
     db_path_override: Path | None = None,
+    env_path_override: Path | None = None,
 ) -> FastAPI:
     app = FastAPI(title="Agentic Job Ops Dashboard", version="0.1.0")
     app.add_middleware(
@@ -84,15 +89,15 @@ def create_app(
             "status": "ok",
             "dry_run": ctx.cfg.app.dry_run,
             "ego_lite_available": EgoLiteScraper.is_available(),
-            "providers": check_provider_health(ctx.cfg),
-            "portal_credentials": check_portal_credentials_status(ctx.cfg),
+            "providers": check_provider_health(ctx.cfg, env_path=env_path_override),
+            "portal_credentials": check_portal_credentials_status(ctx.cfg, env_path=env_path_override),
         }
 
     @app.get("/api/dashboard")
     def api_dashboard() -> dict[str, Any]:
         ctx = get_ctx()
-        providers = check_provider_health(ctx.cfg)
-        creds = check_portal_credentials_status(ctx.cfg)
+        providers = check_provider_health(ctx.cfg, env_path=env_path_override)
+        creds = check_portal_credentials_status(ctx.cfg, env_path=env_path_override)
         master_cv_exists = resolve_master_cv_path(ctx.cfg).exists()
         missing_creds = [
             name
@@ -372,7 +377,7 @@ def create_app(
     @app.get("/api/config")
     def api_get_config() -> dict[str, Any]:
         ctx = get_ctx()
-        return redact_config_for_ui(ctx.cfg)
+        return redact_config_for_ui(ctx.cfg, env_path=env_path_override)
 
     @app.put("/api/config/thresholds")
     def api_update_thresholds(req: ConfigUpdateRequest) -> dict[str, Any]:
@@ -496,6 +501,40 @@ def create_app(
             "portal": portal_name,
             "config": redact_config_for_ui(ctx.cfg),
         }
+
+    @app.put("/api/providers/keys")
+    def api_save_provider_key(req: ProviderKeyRequest) -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            key_env, env_file = save_provider_api_key(req.provider, req.api_key, ctx.cfg, env_path=env_path_override)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        # Never echo API key back in HTTP response
+        return {
+            "status": "saved",
+            "provider": req.provider.strip().lower(),
+            "key_env": key_env,
+            "stored_in": env_file.name,
+            "provider_health": check_provider_health(ctx.cfg, env_path=env_path_override),
+        }
+
+    @app.delete("/api/providers/keys/{provider_name}")
+    def api_delete_provider_key(provider_name: str) -> dict[str, Any]:
+        ctx = get_ctx()
+        deleted = delete_provider_api_key(provider_name, ctx.cfg, env_path=env_path_override)
+        return {
+            "deleted": deleted,
+            "provider": provider_name,
+            "provider_health": check_provider_health(ctx.cfg, env_path=env_path_override),
+        }
+
+    @app.post("/api/providers/{provider_name}/test")
+    def api_test_provider_key(provider_name: str) -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            return test_provider_key(provider_name, ctx.cfg, env_path=env_path_override)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/permissions")
     def api_permissions() -> dict[str, Any]:

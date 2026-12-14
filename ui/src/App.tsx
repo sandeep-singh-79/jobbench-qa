@@ -472,6 +472,24 @@ export default function App() {
                 await api.deleteCredentials(portal);
               }, `Cleared local credentials for ${portal}.`)
             }
+            onSaveProviderKey={(provider, apiKey) =>
+              runAction(async () => {
+                await api.saveProviderKey(provider, apiKey);
+              }, `Saved API key for ${provider} in local .env (chmod 600).`)
+            }
+            onDeleteProviderKey={(provider) =>
+              runAction(async () => {
+                await api.deleteProviderKey(provider);
+              }, `Cleared API key for ${provider} from local .env.`)
+            }
+            onTestProviderKey={async (provider) => {
+              let result: any = null;
+              await runAction(async () => {
+                result = await api.testProviderKey(provider);
+                return `${provider} check [${result.status}]: ${result.message}`;
+              }, `Verified provider ${provider}.`);
+              return result;
+            }}
             onUpsertPortal={(payload) =>
               runAction(async () => {
                 await api.upsertPortal(payload);

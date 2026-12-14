@@ -104,6 +104,12 @@ export const api = {
     req<any>(`/api/credentials/${encodeURIComponent(portal)}/test`, { method: "POST" }),
   deleteCredentials: (portal: string) =>
     req<any>(`/api/credentials/${encodeURIComponent(portal)}`, { method: "DELETE" }),
+  saveProviderKey: (provider: string, api_key: string) =>
+    req<any>("/api/providers/keys", { method: "PUT", body: JSON.stringify({ provider, api_key }) }),
+  deleteProviderKey: (provider: string) =>
+    req<any>(`/api/providers/keys/${encodeURIComponent(provider)}`, { method: "DELETE" }),
+  testProviderKey: (provider: string) =>
+    req<any>(`/api/providers/${encodeURIComponent(provider)}/test`, { method: "POST" }),
   upsertPortal: (payload: Record<string, unknown>) =>
     req<any>("/api/portals", { method: "POST", body: JSON.stringify(payload) }),
   deletePortal: (portal: string) =>

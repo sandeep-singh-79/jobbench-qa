@@ -143,10 +143,19 @@ export const DashboardTab: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Today's Snapshot */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      {/* Today's & Cumulative Snapshot */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
         {[
-          { label: "Discovered Today", val: today.discovered_today ?? 0, sub: "Phase A ingested" },
+          {
+            label: "Total Jobs Identified",
+            val: today.total_identified ?? funnel.total_surfaced ?? 0,
+            sub: "Total roles in pipeline",
+          },
+          {
+            label: "Jobs Identified Today",
+            val: today.identified_today ?? today.discovered_today ?? 0,
+            sub: "Logged or discovered today",
+          },
           { label: "Pending Human Approval", val: today.pending_approvals ?? 0, sub: "Awaiting Phase B gate" },
           { label: "In Recruiter Review", val: today.in_recruiter_review ?? 0, sub: "Drafted or < 7.0 gate" },
           { label: "Synced Today", val: today.synced_today ?? 0, sub: "Drive + Tracker updated" },

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Globe, KeyRound, Loader2, LogIn, Plus, Save, Shield, Trash2 } from "lucide-react";
+import { Cpu, Globe, KeyRound, Loader2, LogIn, Plus, Save, Shield, Trash2 } from "lucide-react";
 
 interface Props {
   config: any;
@@ -8,6 +8,9 @@ interface Props {
   onSaveCredentials: (portal: string, email: string, password: string) => Promise<void>;
   onTestCredentials: (portal: string) => Promise<any>;
   onDeleteCredentials: (portal: string) => Promise<void>;
+  onSaveProviderKey: (provider: string, apiKey: string) => Promise<void>;
+  onDeleteProviderKey: (provider: string) => Promise<void>;
+  onTestProviderKey: (provider: string) => Promise<any>;
   onUpsertPortal: (payload: Record<string, unknown>) => Promise<void>;
   onDeletePortal: (portal: string) => Promise<void>;
   busy: boolean;
@@ -20,6 +23,9 @@ export const ConfigTab: React.FC<Props> = ({
   onSaveCredentials,
   onTestCredentials,
   onDeleteCredentials,
+  onSaveProviderKey,
+  onDeleteProviderKey,
+  onTestProviderKey,
   onUpsertPortal,
   onDeletePortal,
   busy,
@@ -42,6 +48,12 @@ export const ConfigTab: React.FC<Props> = ({
   const [credPassword, setCredPassword] = useState("");
   const [testingPortal, setTestingPortal] = useState<string | null>(null);
   const [credTestResults, setCredTestResults] = useState<Record<string, any>>({});
+
+  // Local-only AI provider API key state (saved to gitignored .env, never browser storage)
+  const [keyProvider, setKeyProvider] = useState("anthropic");
+  const [providerApiKey, setProviderApiKey] = useState("");
+  const [testingProvider, setTestingProvider] = useState<string | null>(null);
+  const [providerTestResults, setProviderTestResults] = useState<Record<string, any>>({});
 
   // Custom portal builder state
   const [portalName, setPortalName] = useState("");
@@ -72,6 +84,17 @@ export const ConfigTab: React.FC<Props> = ({
 
   const portalNames = Object.keys(config.portals || {});
   const credStatusMap = config.portal_credentials_status || {};
+  const providerHealthMap = config.provider_health || {};
+  const keyedProviders = Object.entries(providerHealthMap).filter(
+    ([name, info]: [string, any]) => name !== "mock" && Boolean(info?.key_env)
+  );
+
+  const handleProviderKeySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!providerApiKey.trim()) return;
+    await onSaveProviderKey(keyProvider, providerApiKey.trim());
+    setProviderApiKey("");
+  };
 
   const handleCredSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -465,6 +488,128 @@ export const ConfigTab: React.FC<Props> = ({
           <Save className="h-3.5 w-3.5" /> Save Controls to config.yaml
         </button>
       </div>
+
+      {/* AI Provider API Keys Vault */}
+      <form
+        onSubmit={handleProviderKeySubmit}
+        className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 text-xs space-y-4"
+      >
+        <div>
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
+            <Cpu className="h-4 w-4 text-sky-400" /> AI Model Provider API Keys Vault
+          </h3>
+          <p className="mt-1 text-slate-400">
+            Saved locally to gitignored <code>.env</code> (<code>chmod 600</code>). Never committed or returned in API
+            responses — only <code>SET</code> / <code>NOT SET</code> and readiness are exposed.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <label className="space-y-1">
+            <span className="text-slate-400">Provider</span>
+            <select
+              value={keyProvider}
+              onChange={(e) => setKeyProvider(e.target.value)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+            >
+              {keyedProviders.map(([name, info]: [string, any]) => (
+                <option key={name} value={name}>
+                  {name} ({info.key_env})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="space-y-1 sm:col-span-2">
+            <span className="text-slate-400">API Key</span>
+            <input
+              type="password"
+              value={providerApiKey}
+              onChange={(e) => setProviderApiKey(e.target.value)}
+              placeholder="sk-... / AIza..."
+              autoComplete="new-password"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+            />
+          </label>
+        </div>
+
+        <button
+          type="submit"
+          disabled={busy || !providerApiKey.trim()}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+        >
+          <Save className="h-3.5 w-3.5" /> Save API Key to .env
+        </button>
+
+        <div className="grid grid-cols-1 gap-2 md:grid-cols-2 pt-1">
+          {Object.entries(providerHealthMap)
+            .filter(([name]) => name !== "mock")
+            .map(([name, info]: [string, any]) => {
+              const keySet = info.key_status === "SET";
+              const isTesting = testingProvider === name;
+              const testRes = providerTestResults[name];
+              return (
+                <div key={name} className="rounded-lg bg-slate-950/70 px-3 py-2 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="truncate">
+                      <span className="font-semibold text-white">{name}</span>
+                      <span className="ml-2 text-slate-400">{info.key_env || "local"}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
+                        {info.key_status}
+                      </span>
+                      <span
+                        className={`rounded px-2 py-0.5 font-semibold ${
+                          info.ready ? "bg-emerald-950 text-emerald-300" : "bg-slate-800 text-slate-400"
+                        }`}
+                      >
+                        {info.ready ? "READY" : "OFFLINE"}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={busy || isTesting}
+                        onClick={async () => {
+                          setTestingProvider(name);
+                          try {
+                            const res = await onTestProviderKey(name);
+                            if (res) {
+                              setProviderTestResults((prev) => ({ ...prev, [name]: res }));
+                            }
+                          } finally {
+                            setTestingProvider(null);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-sky-700/70 bg-sky-950/70 px-2 py-0.5 text-[11px] text-sky-200 hover:bg-sky-900/70 disabled:opacity-50"
+                      >
+                        {isTesting ? <Loader2 className="h-3 w-3 animate-spin" /> : "Verify"}
+                      </button>
+                      {keySet && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteProviderKey(name)}
+                          disabled={busy || isTesting}
+                          title={`Clear ${info.key_env} from .env`}
+                          className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-rose-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {testRes && (
+                    <div
+                      className={`rounded px-2 py-1 text-[11px] ${
+                        testRes.ok ? "bg-emerald-950/60 text-emerald-300" : "bg-amber-950/60 text-amber-300"
+                      }`}
+                    >
+                      <span className="font-mono font-semibold">[{testRes.status}]</span> {testRes.message}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+        </div>
+      </form>
 
       {/* Tier & Per-Stage Model Routing */}
       <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 text-xs space-y-3">

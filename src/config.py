@@ -447,6 +447,154 @@ def redact_config_for_ui(cfg: AppConfig, env_path: Path | None = None) -> dict[s
     return data
 
 
+def _update_dotenv_key(target_env: Path, key: str, value: str | None) -> None:
+    """Safely update or delete a single KEY=value entry in local gitignored .env (chmod 600)."""
+    target_env.parent.mkdir(parents=True, exist_ok=True)
+    lines = target_env.read_text(encoding="utf-8").splitlines() if target_env.exists() else []
+    new_lines: list[str] = []
+    replaced = False
+    prefix = f"{key}="
+    for line in lines:
+        stripped = line.lstrip()
+        if stripped.startswith(prefix):
+            replaced = True
+            if value is not None:
+                new_lines.append(f"{key}={value}")
+        else:
+            new_lines.append(line)
+    if not replaced and value is not None:
+        new_lines.append(f"{key}={value}")
+    target_env.write_text("\n".join(new_lines) + ("\n" if new_lines else ""), encoding="utf-8")
+    os.chmod(target_env, 0o600)
+
+
+def save_provider_api_key(
+    provider_name: str,
+    api_key: str,
+    cfg: AppConfig,
+    env_path: Path | None = None,
+) -> tuple[str, Path]:
+    """Persist an AI provider API key ONLY in local gitignored .env (chmod 600)."""
+    pname = provider_name.strip().lower()
+    if pname not in cfg.providers:
+        raise ValueError(f"Unknown provider '{provider_name}'.")
+    prov = cfg.providers[pname]
+    if not prov.key_env:
+        raise ValueError(f"Provider '{pname}' does not use an API key environment variable.")
+    cleaned = api_key.strip()
+    if not cleaned or any(c in cleaned for c in ("\n", "\r")):
+        raise ValueError("Invalid API key.")
+    target_env = env_path or DEFAULT_ENV_PATH
+    _update_dotenv_key(target_env, prov.key_env, cleaned)
+    return prov.key_env, target_env
+
+
+def delete_provider_api_key(
+    provider_name: str,
+    cfg: AppConfig,
+    env_path: Path | None = None,
+) -> bool:
+    """Remove an AI provider API key from local gitignored .env."""
+    pname = provider_name.strip().lower()
+    if pname not in cfg.providers or not cfg.providers[pname].key_env:
+        return False
+    target_env = env_path or DEFAULT_ENV_PATH
+    if not target_env.exists():
+        return False
+    _update_dotenv_key(target_env, cfg.providers[pname].key_env, None)
+    return True
+
+
+def test_provider_key(
+    provider_name: str,
+    cfg: AppConfig,
+    env_path: Path | None = None,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Verify configured provider readiness/auth via a read-only /models probe (no tokens billed)."""
+    pname = provider_name.strip().lower()
+    if pname not in cfg.providers:
+        raise ValueError(f"Unknown provider '{provider_name}'.")
+    prov = cfg.providers[pname]
+    if prov.transport == "mock":
+        return {"provider": pname, "ok": True, "status": "mock_ready", "message": "Deterministic dry-run mock provider is ready."}
+
+    env = load_env_dict(env_path)
+    api_key = env.get(prov.key_env, "").strip() if prov.key_env else ""
+    if pname == "9router" or "localhost" in prov.base_url or "127.0.0.1" in prov.base_url:
+        ok, models = probe_9router(prov.base_url, timeout=timeout)
+        return {
+            "provider": pname,
+            "ok": ok,
+            "status": "reachable" if ok else "unreachable",
+            "model_count": len(models),
+            "message": (
+                f"9Router reachable with {len(models)} models."
+                if ok
+                else f"9Router not reachable at {prov.base_url}."
+            ),
+        }
+
+    if not api_key and not prov.allow_empty_key:
+        return {
+            "provider": pname,
+            "ok": False,
+            "status": "missing_key",
+            "message": f"{prov.key_env} is NOT SET in local .env.",
+        }
+
+    if cfg.app.dry_run:
+        return {
+            "provider": pname,
+            "ok": True,
+            "status": "dry_run_ok",
+            "message": f"Dry-run check: {prov.key_env} is SET (live network probe skipped).",
+        }
+
+    models_url = prov.base_url.rstrip("/") + "/models"
+    headers: dict[str, str] = {}
+    if prov.transport == "anthropic":
+        headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+    elif prov.transport == "gemini" and "generativelanguage.googleapis.com" in prov.base_url:
+        headers = {"Authorization": f"Bearer {api_key}", "x-goog-api-key": api_key}
+    else:
+        headers = {"Authorization": f"Bearer {api_key}"}
+
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.get(models_url, headers=headers)
+            if resp.status_code == 200:
+                data = resp.json() if "json" in resp.headers.get("content-type", "").lower() else {}
+                count = len(data.get("data", [])) if isinstance(data, dict) and isinstance(data.get("data"), list) else 0
+                return {
+                    "provider": pname,
+                    "ok": True,
+                    "status": "verified",
+                    "model_count": count,
+                    "message": f"{prov.label} authenticated cleanly (HTTP 200).",
+                }
+            if resp.status_code in (401, 403):
+                return {
+                    "provider": pname,
+                    "ok": False,
+                    "status": "invalid_key",
+                    "message": f"{prov.label} rejected API key (HTTP {resp.status_code}).",
+                }
+            return {
+                "provider": pname,
+                "ok": False,
+                "status": f"http_{resp.status_code}",
+                "message": f"{prov.label} returned HTTP {resp.status_code}.",
+            }
+    except httpx.HTTPError as exc:
+        return {
+            "provider": pname,
+            "ok": False,
+            "status": "network_error",
+            "message": f"Network error reaching {prov.label}: {exc}",
+        }
+
+
 def auto_wire_local_config(
     output_path: Path | None = None,
     env_path: Path | None = None,

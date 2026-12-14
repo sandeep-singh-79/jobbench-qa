@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,6 +32,23 @@ def make_dedup_key(company: str, title: str, external_id: str = "", url: str = "
     else:
         raw = f"{norm_company}|{norm_title}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def _extract_date_iso(raw_date: str) -> str | None:
+    """Normalize sheet date strings like 'Dec 14, 2026' or '2026-12-04 (...)' to YYYY-MM-DD."""
+    s = (raw_date or "").strip()
+    if not s:
+        return None
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})", s)
+    if m:
+        return m.group(1)
+    head = s.split("(")[0].strip()
+    for fmt in ("%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%Y/%m/%d", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(head, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
 
 
 def _categorize_channel(raw_portal: str, url: str = "") -> tuple[str, str]:
@@ -614,19 +632,12 @@ class StateDB:
     def get_today_snapshot(self) -> dict[str, Any]:
         today_prefix = today_date_str()
         with self._connect() as conn:
-            discovered_today = conn.execute(
-                "SELECT COUNT(*) AS c FROM jobs WHERE created_at LIKE ?", (f"{today_prefix}%",)
-            ).fetchone()["c"]
-            pending_approvals = conn.execute(
-                "SELECT COUNT(*) AS c FROM jobs WHERE status = 'discovered' AND verdict LIKE 'Apply%'"
-            ).fetchone()["c"]
-            in_review = conn.execute(
-                "SELECT COUNT(*) AS c FROM jobs WHERE status IN ('drafted', 'review_failed')"
-            ).fetchone()["c"]
-            synced_today = conn.execute(
-                "SELECT COUNT(*) AS c FROM jobs WHERE tracker_synced = 1 AND updated_at LIKE ?",
-                (f"{today_prefix}%",),
-            ).fetchone()["c"]
+            rows = conn.execute(
+                """
+                SELECT status, verdict, posted_date, verification_status, tracker_synced, created_at, updated_at
+                FROM jobs
+                """
+            ).fetchall()
             ready_links = [
                 dict(r)
                 for r in conn.execute(
@@ -638,9 +649,44 @@ class StateDB:
                     """
                 ).fetchall()
             ]
+
+        total_identified = len(rows)
+        identified_today = 0
+        pending_approvals = 0
+        in_review = 0
+        synced_today = 0
+
+        for r in rows:
+            st = str(r["status"] or "")
+            verdict = str(r["verdict"] or "")
+            ver_status = str(r["verification_status"] or "")
+            norm_posted = _extract_date_iso(str(r["posted_date"] or ""))
+            created_today = str(r["created_at"] or "").startswith(today_prefix)
+            updated_today = str(r["updated_at"] or "").startswith(today_prefix)
+            is_imported = ver_status.startswith("Imported from ")
+
+            if is_imported:
+                if norm_posted == today_prefix:
+                    identified_today += 1
+            elif created_today or norm_posted == today_prefix:
+                identified_today += 1
+
+            if st == "discovered" and verdict.startswith("Apply"):
+                pending_approvals += 1
+            if st in ("drafted", "review_failed"):
+                in_review += 1
+            if int(r["tracker_synced"] or 0) == 1:
+                if is_imported:
+                    if norm_posted == today_prefix:
+                        synced_today += 1
+                elif updated_today:
+                    synced_today += 1
+
         return {
             "date": today_prefix,
-            "discovered_today": discovered_today,
+            "total_identified": total_identified,
+            "identified_today": identified_today,
+            "discovered_today": identified_today,
             "pending_approvals": pending_approvals,
             "in_recruiter_review": in_review,
             "synced_today": synced_today,
