@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -653,3 +654,147 @@ def run_prefill(
         details={"portal": job.get("portal"), "submitted": res.get("submitted", False)},
     )
     return res
+
+
+def _map_sheet_status(raw_status: str) -> str:
+    norm = raw_status.strip().lower()
+    if norm == "applied":
+        return "applied"
+    if norm == "ready to apply":
+        return "ready_to_sync"
+    if norm == "decision pending":
+        return "hold"
+    if norm == "discarded":
+        return "discarded"
+    return "discovered"
+
+
+def _extract_portal_and_url(portal_raw: str, url_raw: str = "") -> tuple[str, str]:
+    url = url_raw.strip()
+    if not url:
+        m = re.search(r"https?://[^\s)]+", portal_raw)
+        if m:
+            url = m.group(0)
+    portal_clean = re.sub(r"\(.*?\)", "", portal_raw).strip().lower()
+    if "linkedin" in portal_clean:
+        return "linkedin", url
+    if "naukri" in portal_clean:
+        return "naukri", url
+    if "hirist" in portal_clean:
+        return "hirist", url
+    if "foundit" in portal_clean or "monster" in portal_clean:
+        return "foundit", url
+    if "indeed" in portal_clean:
+        return "indeed", url
+    return (portal_clean[:32] or "direct_ats"), url
+
+
+def run_pull(
+    cfg: AppConfig,
+    db: StateDB,
+    drive: GoogleDriveClient,
+) -> dict[str, Any]:
+    """Pull historical jobs from Google Drive Tracker + QA Leadership Reports into local SQLite."""
+    assert_permitted("job-discovery-triage", "gsheets_read")
+    master_cv_path = None
+    master_prompt_ok = False
+    if cfg.google_drive.drive_native and not drive.dry_run:
+        master_prompt_ok = drive.fetch_master_prompt() is not None
+        master_cv_path = str(drive.fetch_master_cv())
+
+    tracker_rows = drive.fetch_existing_tracker_rows()
+    report_rows = drive.fetch_daily_report_rows()
+
+    imported = 0
+    updated = 0
+
+    for row in tracker_rows:
+        title = sanitize_untrusted_text(row.get("Job Title", ""))
+        company = sanitize_untrusted_text(row.get("Company", ""))
+        if not title or not company:
+            continue
+        location = sanitize_untrusted_text(row.get("Location / Details", ""))
+        portal, url = _extract_portal_and_url(row.get("Portal", ""))
+        status = _map_sheet_status(row.get("Application Status", ""))
+        summary = sanitize_untrusted_text(row.get("Review Summary & Fit", ""))
+        actions = sanitize_untrusted_text(row.get("Action Items", ""))
+        notes = f"{summary}\n{actions}".strip()
+
+        existing = db.find_duplicate(company=company, title=title, url=url)
+        jid, is_new = db.upsert_job(
+            {
+                "dedup_key": existing["dedup_key"] if existing else make_dedup_key(company, title, url=url),
+                "portal": portal,
+                "url": url,
+                "title": title,
+                "company": company,
+                "location": location,
+                "work_mode": infer_work_mode(location, notes),
+                "posted_date": row.get("Date Logged / Applied", "") or today_date_str(),
+                "jd_text": notes,
+                "verification_status": "Imported from Tracker",
+                "fit_score": existing["fit_score"] if existing else 7.5,
+                "verdict": "Apply (High Priority)" if status in ("applied", "ready_to_sync") else "Hold",
+                "status": status,
+                "archetype": choose_archetype({"title": title, "jd_text": notes}, cfg.candidate.archetypes),
+            }
+        )
+        db.update_job_fields(jid, status=status, tracker_synced=1)
+        if is_new:
+            imported += 1
+        else:
+            updated += 1
+
+    for row in report_rows:
+        company = sanitize_untrusted_text(row.get("Company Name", ""))
+        title = sanitize_untrusted_text(row.get("Job Title", ""))
+        if not company or not title:
+            continue
+        location = sanitize_untrusted_text(row.get("Location / Work Mode", ""))
+        url = row.get("Direct Application Link", "").strip()
+        portal, url = _extract_portal_and_url(row.get("Source", ""), url)
+        raw_status = row.get("Application Status (Live Tracker Sync)", "")
+        status = _map_sheet_status(raw_status)
+        flags = sanitize_untrusted_text(row.get("Key Qualifications & Verification Flags", ""))
+
+        # Skip if already imported from Tracker with matching company+title
+        existing = db.find_duplicate(company=company, title=title, url=url) or db.find_duplicate(
+            company=company, title=title
+        )
+        if existing is not None:
+            continue
+        jid, is_new = db.upsert_job(
+            {
+                "dedup_key": make_dedup_key(company, title, url=url),
+                "portal": portal,
+                "url": url,
+                "title": title,
+                "company": company,
+                "location": location,
+                "work_mode": infer_work_mode(location, flags),
+                "salary": sanitize_untrusted_text(row.get("Salary Range", "Undisclosed")),
+                "posted_date": row.get("Posting Date", "") or today_date_str(),
+                "jd_text": flags,
+                "verification_status": "Imported from Daily Report",
+                "fit_score": 7.0,
+                "verdict": "Apply (Secondary / Opportunistic)" if status == "discovered" else status,
+                "status": status,
+                "archetype": choose_archetype({"title": title, "jd_text": flags}, cfg.candidate.archetypes),
+            }
+        )
+        if is_new:
+            imported += 1
+
+    db.log_step_run(
+        "pull",
+        "ok",
+        f"Pulled {imported} new / {updated} updated jobs from Drive Sheets",
+    )
+    return {
+        "imported": imported,
+        "updated": updated,
+        "tracker_rows_read": len(tracker_rows),
+        "report_rows_read": len(report_rows),
+        "master_prompt_cached": master_prompt_ok,
+        "master_cv_path": master_cv_path,
+    }

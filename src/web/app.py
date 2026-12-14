@@ -39,6 +39,7 @@ from src.pipeline import (
     run_discover,
     run_generate,
     run_prefill,
+    run_pull,
     run_review,
     run_sync,
 )
@@ -318,6 +319,14 @@ def create_app(
         ctx = get_ctx()
         try:
             return run_sync(job_id=job_id, cfg=ctx.cfg, db=ctx.db, drive=ctx.drive)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/sync/pull")
+    def api_pull_from_drive() -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            return run_pull(cfg=ctx.cfg, db=ctx.db, drive=ctx.drive)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

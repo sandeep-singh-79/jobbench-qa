@@ -25,6 +25,7 @@ from src.pipeline import (
     run_discover,
     run_generate,
     run_prefill,
+    run_pull,
     run_review,
     run_sync,
 )
@@ -210,6 +211,17 @@ def prefill(
     """Phase C2: Populate application form via ego-lite, pausing strictly before Submit."""
     ctx = build_runtime(config_path, dry_run)
     result = run_prefill(job_id=job_id, cfg=ctx.cfg, db=ctx.db, dry_run=ctx.cfg.app.dry_run)
+    console.print_json(json.dumps(result))
+
+
+@app.command()
+def pull(
+    dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+    config_path: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Pull historical jobs from Google Drive Tracker & QA Leadership Reports into SQLite."""
+    ctx = build_runtime(config_path, dry_run)
+    result = run_pull(cfg=ctx.cfg, db=ctx.db, drive=ctx.drive)
     console.print_json(json.dumps(result))
 
 

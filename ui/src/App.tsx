@@ -94,7 +94,7 @@ export default function App() {
   };
 
   const runAction = async (
-    fn: () => Promise<void>,
+    fn: () => Promise<string | void>,
     label: string,
     stageKey?: StageKey,
     resetAllStages = false
@@ -109,7 +109,7 @@ export default function App() {
       setActiveStageMsg(`Running ${STAGE_LABELS.find((s) => s.key === stageKey)?.label || stageKey}...`);
     }
     try {
-      await fn();
+      const customToast = await fn();
       if (stageKey) {
         setStage(stageKey, "done");
       }
@@ -119,7 +119,7 @@ export default function App() {
         setJobDetail(detail);
       }
       setActiveStageMsg("");
-      setToast(label);
+      setToast(typeof customToast === "string" && customToast ? customToast : label);
     } catch (err: any) {
       if (stageKey) {
         setStage(stageKey, "error");
@@ -273,6 +273,17 @@ export default function App() {
               dashboard={dashboard}
               busy={busy}
               onRefresh={() => runAction(async () => {}, "Dashboard refreshed.")}
+              onPullFromDrive={() =>
+                runAction(
+                  async () => {
+                    const res = await api.pullFromDrive();
+                    return `Pulled ${res.imported ?? 0} new / ${res.updated ?? 0} updated jobs from Google Drive.`;
+                  },
+                  "Pulled historical data from Google Drive.",
+                  "sync",
+                  true
+                )
+              }
               onRunQuickSample={() =>
                 runAction(
                   async () => {

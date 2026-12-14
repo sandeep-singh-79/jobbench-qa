@@ -149,6 +149,46 @@ class GoogleDriveClient:
             results.append({str(headers[i]): str(row[i]) if i < len(row) else "" for i in range(len(headers))})
         return results
 
+    def fetch_daily_report_rows(self) -> list[dict[str, str]]:
+        """Read-only lookup of all daily tabs in QA Leadership Job Reports - 2026."""
+        assert_permitted("job-discovery-triage", "gsheets_read")
+        if self.dry_run:
+            return []
+        reports_id = self.resolve_file_id(
+            self.cfg.google_drive.reports_sheet_id_env,
+            self.cfg.google_drive.reports_sheet_title,
+        )
+        if not reports_id:
+            return []
+        try:
+            sheets_meta = json.loads(self._run_cli(["gsheets", "readonly", "list-sheets", reports_id, "--json"]))
+        except (RuntimeError, json.JSONDecodeError):
+            return []
+
+        skip_tabs = {
+            self.cfg.google_drive.reports_dashboard_tab,
+            self.cfg.google_drive.reports_template_tab,
+            self.cfg.google_drive.reports_sync_tab,
+        }
+        collected: list[dict[str, str]] = []
+        for s in sheets_meta:
+            if not isinstance(s, dict):
+                continue
+            tab_title = str(s.get("title", ""))
+            if not tab_title or tab_title in skip_tabs:
+                continue
+            rows = self._read_sheet_rows(reports_id, f"'{tab_title}'!A1:I200")
+            if len(rows) < 2:
+                continue
+            headers = rows[0]
+            for row in rows[1:]:
+                if not any(str(c).strip() for c in row):
+                    continue
+                item = {str(headers[i]): str(row[i]) if i < len(row) else "" for i in range(len(headers))}
+                item["_tab"] = tab_title
+                collected.append(item)
+        return collected
+
     def ensure_folder(self, parent_id: str, name: str) -> str:
         assert_permitted("gdrive-tracker-sync", "gdrive_write")
         if self.dry_run:

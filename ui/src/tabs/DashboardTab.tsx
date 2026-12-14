@@ -5,6 +5,7 @@ import { api } from "../api";
 interface Props {
   dashboard: any;
   onRefresh: () => void;
+  onPullFromDrive: () => void;
   onRunQuickSample: () => void;
   onRunFullSample: () => void;
   busy: boolean;
@@ -14,6 +15,7 @@ interface Props {
 export const DashboardTab: React.FC<Props> = ({
   dashboard,
   onRefresh,
+  onPullFromDrive,
   onRunQuickSample,
   onRunFullSample,
   busy,
@@ -101,6 +103,13 @@ export const DashboardTab: React.FC<Props> = ({
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
           >
             <RefreshCw className="h-3.5 w-3.5" /> Refresh
+          </button>
+          <button
+            onClick={onPullFromDrive}
+            disabled={busy}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-700/70 bg-sky-950/70 px-3 py-2 text-xs font-medium text-sky-200 hover:bg-sky-900/70 disabled:opacity-50"
+          >
+            <Download className="h-3.5 w-3.5" /> Pull Google Drive Data
           </button>
           <button
             onClick={onRunQuickSample}

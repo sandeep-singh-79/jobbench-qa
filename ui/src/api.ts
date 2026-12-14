@@ -93,6 +93,7 @@ export const api = {
   review: (id: number, auto_revise = true) =>
     req<any>(`/api/jobs/${id}/review`, { method: "POST", body: JSON.stringify({ auto_revise }) }),
   sync: (id: number) => req<any>(`/api/jobs/${id}/sync`, { method: "POST" }),
+  pullFromDrive: () => req<any>("/api/sync/pull", { method: "POST" }),
   prefill: (id: number) => req<any>(`/api/jobs/${id}/prefill`, { method: "POST" }),
   getConfig: () => req<any>("/api/config"),
   updateThresholds: (payload: Record<string, unknown>) =>

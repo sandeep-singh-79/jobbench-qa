@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from fastapi.testclient import TestClient
+
 from src.config import EXAMPLE_CONFIG_PATH, REPO_ROOT, load_config
 from src.gdrive_client import GoogleDriveClient, format_report_tab_name, sanitize_sheet_cell
 from src.llm_router import LLMRouter
-from src.pipeline import run_generate, run_review, run_sync
+from src.pipeline import run_generate, run_pull, run_review, run_sync
 from src.state_db import StateDB
+from src.web.app import create_app
 
 
 def test_format_report_tab_name():
@@ -160,3 +163,63 @@ def test_sync_supports_applied_status(tmp_path: Path):
     sync_res = run_sync(job_id=jid, cfg=cfg, db=db, drive=drive)
     assert sync_res["tracker"]["row"][4] == "Applied"
     assert db.get_job(jid)["status"] == "applied"
+
+
+def test_pull_from_drive_imports_tracker_and_reports(tmp_path: Path, monkeypatch):
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.app.dry_run = False
+    cfg.storage.db_path = str(tmp_path / "pull.db")
+    cfg.google_drive.drive_native = False
+    monkeypatch.setenv("GSHEET_TRACKER_ID", "tracker-sheet-pull")
+    monkeypatch.setenv("GSHEET_REPORTS_ID", "reports-sheet-pull")
+
+    def fake_run_cli(self, cmd: list[str]) -> str:
+        if cmd[:3] == ["gsheets", "readonly", "list-sheets"]:
+            return json.dumps([{"id": 0, "title": "Dashboard"}, {"id": 1, "title": "Tracker Sync"}, {"id": 2, "title": "Mar 30, 2026"}])
+        if cmd[:3] == ["gsheets", "readonly", "read"] and cmd[3] == "tracker-sheet-pull":
+            return json.dumps(
+                [
+                    ["Job Title", "Company", "Location / Details", "Portal", "Application Status", "Date Logged / Applied", "Review Summary & Fit", "Action Items"],
+                    ["Principal QA Architect", "Crewlia", "Remote", "LinkedIn", "Applied", "2026-03-30", "8.8/10 strong", "Follow up"],
+                    ["Test Architect", "Deltek", "Gurugram | Hybrid", "Naukri - https://deltek.example/jobs/1", "Decision Pending", "2026-03-29", "7.9/10", "Wait"],
+                ]
+            )
+        if cmd[:3] == ["gsheets", "readonly", "read"] and cmd[3] == "reports-sheet-pull":
+            return json.dumps(
+                [
+                    ["Company Name", "Job Title", "Location / Work Mode", "Source", "Salary Range", "Posting Date", "Direct Application Link", "Key Qualifications", "Application Status"],
+                    ["Crewlia", "Principal QA Architect", "Remote", "LinkedIn", "50 LPA", "2026-03-30", "https://crewlia.example/1", "Playwright, CI/CD", "Applied"],
+                    ["UntrackedCorp", "Director of QE", "Bengaluru | Hybrid", "Direct", "", "2026-03-30", "https://untracked.example/2", "API & AI testing", "Surfaced"],
+                ]
+            )
+        return "{}"
+
+    monkeypatch.setattr(GoogleDriveClient, "_run_cli", fake_run_cli)
+    db = StateDB(tmp_path / "pull.db")
+    drive = GoogleDriveClient(cfg, dry_run=False)
+
+    res = run_pull(cfg=cfg, db=db, drive=drive)
+    assert res["tracker_rows_read"] == 2
+    assert res["report_rows_read"] == 2
+    assert res["imported"] == 3
+
+    jobs = db.list_jobs(limit=10)
+    by_company = {j["company"]: j for j in jobs}
+    assert by_company["Crewlia"]["status"] == "applied"
+    assert by_company["Crewlia"]["portal"] == "linkedin"
+    assert by_company["Deltek"]["status"] == "hold"
+    assert by_company["Deltek"]["portal"] == "naukri"
+    assert by_company["UntrackedCorp"]["status"] == "discovered"
+
+    # Re-pulling the same sheets via API updates idempotently without duplicating rows
+    cfg_file = tmp_path / "pull_config.yaml"
+    cfg_data = cfg.model_dump()
+    cfg_file.write_text(json.dumps(cfg_data), encoding="utf-8")
+    app = create_app(config_path=cfg_file, dry_run=False, db_path_override=tmp_path / "pull.db")
+    client = TestClient(app)
+    resp = client.post("/api/sync/pull")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["imported"] == 0
+    assert body["updated"] >= 2
+    assert len(db.list_jobs(limit=10)) == 3
