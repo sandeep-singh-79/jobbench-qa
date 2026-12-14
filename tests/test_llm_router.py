@@ -45,7 +45,11 @@ def test_fallback_on_429_5xx_401_and_missing_key(tmp_path: Path):
         return '{"ok": true}', 120, 45
 
     router = LLMRouter(cfg, db=db, dry_run=False, env_path=env_file, http_caller=fake_caller)
-    res = router.complete("discover", [{"role": "user", "content": "test"}])
+    assert router.resolve_chain("discover")[1][0] == "9router/ag/gemini-3.8-flash"
+    assert router.resolve_chain("generate")[1][0] == "9router/ag/claude-sonnet-4-6"
+    assert router.resolve_chain("escalate")[1][0] == "9router/ag/claude-opus-4-6-thinking"
+
+    res = router.complete("generate", [{"role": "user", "content": "test"}])
 
     assert res.provider == "openrouter"
     assert res.fallback_used is True

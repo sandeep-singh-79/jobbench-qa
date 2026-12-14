@@ -118,8 +118,11 @@ tiers:
 steps:
   discover:
     tier: "worker"
-    primary: null
-    fallback_chain: []
+    primary: "9router/ag/gemini-3.8-flash"
+    fallback_chain:
+      - "gemini/gemini-2.5-flash"
+      - "openai/gpt-4.1-mini"
+      - "openrouter/anthropic/claude-sonnet-4-6"
     max_tokens: 3000
   generate:
     tier: "worker"
