@@ -62,7 +62,8 @@ class EgoLiteScraper:
         proc = subprocess.run([binary, "nodejs"], input=script, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"{binary} failed: {proc.stderr.strip() or proc.stdout.strip()}")
-        return proc.stdout
+        # ego-browser nodejs emits console.log output to stderr in v2.3.x
+        return f"{proc.stdout}\n{proc.stderr}".strip()
 
     def ensure_local_session(self, portal_name: str) -> dict[str, str]:
         """Use existing ego-lite Space session or local-only .env/credentials.local.yaml login."""

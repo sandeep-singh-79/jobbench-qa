@@ -249,3 +249,22 @@ def test_ego_lite_login_script_uses_list_task_spaces(tmp_path: Path, monkeypatch
     assert len(captured_scripts) == 1
     assert "listTaskSpaces()" in captured_scripts[0]
     assert "findTaskSpace" not in captured_scripts[0]
+
+
+def test_run_ego_nodejs_captures_stderr(monkeypatch):
+    import subprocess
+
+    from src.config import load_config
+    from src.scrapers.ego_lite import EgoLiteScraper
+
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    monkeypatch.setattr(EgoLiteScraper, "resolve_binary", staticmethod(lambda: "/bin/echo"))
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            args=a[0], returncode=0, stdout="", stderr='__AUTH_TEST__{"ok":true}__AUTH_END__\n'
+        ),
+    )
+    out = EgoLiteScraper(cfg, dry_run=False)._run_ego_nodejs("console.log(1)")
+    assert "__AUTH_TEST__" in out
