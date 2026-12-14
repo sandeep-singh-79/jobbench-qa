@@ -141,9 +141,9 @@ def test_snapshot_separates_total_identified_from_identified_today(tmp_path: Pat
 
 
 def test_list_jobs_orders_expiring_soon_then_latest_discovery(tmp_path: Path):
-    from datetime import UTC, datetime, timedelta
+    from datetime import datetime, timedelta
 
-    today_dt = datetime.now(UTC).date()
+    today_dt = datetime.strptime(today_date_str(), "%Y-%m-%d").date()
     today_s = today_dt.strftime("%Y-%m-%d")
     in_2d = (today_dt + timedelta(days=2)).strftime("%Y-%m-%d")
     older_s = (today_dt - timedelta(days=5)).strftime("%Y-%m-%d")

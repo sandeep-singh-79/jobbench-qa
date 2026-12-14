@@ -102,7 +102,7 @@ export const DiscoveryTab: React.FC<Props> = ({
     const compQ = companyFilter.trim().toLowerCase();
     const locQ = locationFilter.trim().toLowerCase();
     const minFit = minFitFilter ? Number(minFitFilter) : null;
-    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayStr = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
     const todayMs = new Date(`${todayStr}T00:00:00Z`).getTime();
 
     const list = jobs.filter((j) => {

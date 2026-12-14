@@ -266,9 +266,23 @@ def probe_9router(base_url: str = "http://localhost:20128/v1", timeout: float = 
 def check_provider_health(cfg: AppConfig, env_path: Path | None = None) -> dict[str, dict[str, Any]]:
     """Return non-secret provider readiness (SET / NOT SET / REACHABLE)."""
     env = load_env_dict(env_path)
+    target_env = env_path or DEFAULT_ENV_PATH
+    dotenv_map = {k: v for k, v in dotenv_values(target_env).items() if v is not None} if target_env.exists() else {}
+    hermes_path = Path.home() / ".hermes" / ".env"
+    hermes_map = {k: v for k, v in dotenv_values(hermes_path).items() if v is not None} if hermes_path.exists() else {}
+
     status: dict[str, dict[str, Any]] = {}
     for name, prov in cfg.providers.items():
         key_set = bool(env.get(prov.key_env, "").strip()) if prov.key_env else False
+        key_source = "none"
+        if prov.key_env and key_set:
+            if (os.environ.get(prov.key_env, "") or "").strip():
+                key_source = "shell_env"
+            elif (dotenv_map.get(prov.key_env, "") or "").strip():
+                key_source = "dotenv"
+            elif (hermes_map.get(prov.key_env, "") or "").strip():
+                key_source = "hermes_env"
+
         reachable: bool | None = None
         live_models: list[str] = []
         if name == "9router" or "localhost" in prov.base_url or "127.0.0.1" in prov.base_url:
@@ -284,6 +298,7 @@ def check_provider_health(cfg: AppConfig, env_path: Path | None = None) -> dict[
             "base_url": prov.base_url,
             "key_env": prov.key_env or None,
             "key_status": "SET" if key_set else ("NOT_REQUIRED" if prov.allow_empty_key else "NOT SET"),
+            "key_source": key_source,
             "reachable": reachable,
             "ready": ready,
             "models": live_models if live_models else prov.models,

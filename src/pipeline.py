@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
@@ -171,6 +172,7 @@ def _evaluate_discovered_job(
     tracker_rows: list[dict[str, str]] | None = None,
     discovery_date: str = "",
     expiry_date: str = "",
+    skip_llm_if_duplicate: bool = False,
 ) -> dict[str, Any]:
     """Evaluate a single ScrapedJob through O(1) dedup, fitment triage, escalation, and SQLite persistence."""
     dup = db.find_duplicate(
@@ -185,6 +187,36 @@ def _evaluate_discovered_job(
         and r.get("Job Title", "").strip().lower() == scraped.title.strip().lower()
         for r in rows
     )
+
+    incoming_hash = hashlib.sha256(scraped.jd_text.encode("utf-8")).hexdigest()[:16] if scraped.jd_text else ""
+    if skip_llm_if_duplicate and dup is not None:
+        dup_terminal = dup.get("status") in (
+            "applied",
+            "discarded",
+            "ready_to_sync",
+            "synced",
+            "prefilled_awaiting_submit",
+        )
+        same_jd = bool(incoming_hash and dup.get("jd_hash") == incoming_hash)
+        if dup_terminal or same_jd:
+            return {
+                "job_id": int(dup["id"]),
+                "is_new": False,
+                "llm_skipped": True,
+                "duplicate_in_sqlite": True,
+                "duplicate_in_tracker": tracker_match,
+                "company": str(dup.get("company", scraped.company)),
+                "title": str(dup.get("title", scraped.title)),
+                "work_mode": str(dup.get("work_mode", scraped.work_mode)),
+                "fit_score": float(dup.get("fit_score", 0.0)),
+                "verdict": str(dup.get("verdict", "")),
+                "ats_collision_flag": bool(dup.get("ats_collision_flag")),
+                "advisor_escalated": False,
+                "advisor_notes": None,
+                "watchouts": json.loads(dup.get("watchouts_json", "[]") or "[]")
+                if isinstance(dup.get("watchouts_json"), str)
+                else list(dup.get("watchouts", [])),
+            }
 
     ats_platform = _detect_ats_platform(scraped.url, scraped.jd_text)
     same_company_reqs = db.count_company_active_reqs(scraped.company)
@@ -285,8 +317,8 @@ def _evaluate_discovered_job(
             "location": scraped.location,
             "work_mode": scraped.work_mode,
             "salary": scraped.salary,
-            "posted_date": scraped.posted_date or today_date_str(),
-            "discovery_date": discovery_date or today_date_str(),
+            "posted_date": scraped.posted_date or today_date_str(cfg.app.timezone),
+            "discovery_date": discovery_date or today_date_str(cfg.app.timezone),
             "expiry_date": expiry_date,
             "jd_text": scraped.jd_text,
             "verification_status": scraped.verification_status,
@@ -487,20 +519,24 @@ def run_log_surfaced_to_reports(
     job_ids: list[int] | None = None,
     limit: int = 25,
 ) -> dict[str, Any]:
-    """Write surfaced (Phase A) jobs directly into today's tab of QA Leadership Job Reports - 2026."""
+    """Write today's surfaced (Phase A) jobs to QA Leadership Job Reports - 2026 in one batch."""
     assert_permitted("gdrive-tracker-sync", "gsheets_write_targeted")
+    today_str = today_date_str(cfg.app.timezone)
     if job_ids:
-        targets = [j for jid in job_ids if (j := db.get_job(jid)) is not None]
+        targets = [j for jid in job_ids if (j := db.get_job(jid)) is not None][:limit]
     else:
-        targets = [j for j in db.list_jobs(status="discovered", limit=limit)]
+        candidates = db.list_jobs(status="discovered", limit=max(limit * 4, 200))
+        targets = [j for j in candidates if (j.get("discovery_date") or "") == today_str][:limit]
 
-    logged: list[dict[str, Any]] = []
-    for job in targets[:limit]:
-        res = drive.log_daily_report_row(job, note="Surfaced via Phase A")
-        logged.append({"job_id": job["id"], "company": job["company"], "daily_tab": res.get("daily_tab")})
-
-    db.log_step_run("log_reports", "ok", f"Logged {len(logged)} surfaced jobs to QA Leadership Reports")
-    return {"logged_count": len(logged), "entries": logged}
+    batch_res = drive.log_daily_report_rows_batch(
+        targets,
+        note="Surfaced via Phase A",
+        tab_date=today_str,
+    )
+    daily_tab = batch_res.get("daily_tab", "")
+    logged = [{"job_id": j["id"], "company": j["company"], "daily_tab": daily_tab} for j in targets]
+    db.log_step_run("log_reports", "ok", f"Batch-logged {len(logged)} surfaced jobs to QA Leadership Reports")
+    return {"logged_count": len(logged), "daily_tab": daily_tab, "entries": logged}
 
 
 def run_discover_batch(
@@ -592,8 +628,9 @@ def run_discover_batch(
             router=router,
             drive=drive,
             tracker_rows=tracker_rows,
-            discovery_date=today_date_str(),
+            discovery_date=today_date_str(cfg.app.timezone),
             expiry_date=str(item.get("expiry_date", "") or "").strip(),
+            skip_llm_if_duplicate=True,
         )
         results.append(ev)
         if ev["is_new"] or log_to_reports:
@@ -624,6 +661,44 @@ def compute_daily_lookback_hours(
     if dt.weekday() == 0:
         return 72, "Monday 72h weekend lookback (since Friday 9:30 AM)"
     return 48, "Weekday 48h lookback"
+
+
+def _is_within_lookback(
+    posted_text: str,
+    jd_text: str,
+    lookback_hours: int,
+    timezone_name: str = "Asia/Kolkata",
+) -> bool:
+    """Filter out explicitly stale postings older than lookback_hours (allow undated snippets)."""
+    blob = f"{posted_text or ''} {jd_text[:500] if jd_text else ''}".lower()
+    if any(k in blob for k in ("just now", "just posted", "today", "few hours ago")):
+        return True
+    if "yesterday" in blob:
+        return lookback_hours >= 24
+
+    rel = re.search(r"(\d+)\+?\s*(hour|hr|hrs|day|days|d|week|weeks|w|month|months)\s*ago", blob)
+    if rel:
+        val = int(rel.group(1))
+        unit = rel.group(2)
+        if unit.startswith(("h",)):
+            return val <= lookback_hours
+        if unit.startswith("d"):
+            return (val * 24) <= lookback_hours
+        if unit.startswith("w"):
+            return (val * 7 * 24) <= lookback_hours
+        if unit.startswith("m"):
+            return (val * 30 * 24) <= lookback_hours
+
+    iso = _extract_date_iso(posted_text)
+    if iso:
+        try:
+            tz = ZoneInfo(timezone_name)
+            cutoff_date = (datetime.now(tz) - timedelta(hours=lookback_hours)).date()
+            post_date = datetime.strptime(iso, "%Y-%m-%d").date()
+            return post_date >= cutoff_date
+        except ValueError:
+            pass
+    return True
 
 
 def _extract_portal_job_links(html: str, base_url: str, limit: int = 5) -> list[dict[str, str]]:
@@ -680,6 +755,8 @@ def run_daily_scan(
     results: list[dict[str, Any]] = []
     portal_results: list[dict[str, Any]] = []
     logged_ids: list[int] = []
+    skipped_stale = 0
+    today_str = today_date_str(cfg.app.timezone)
     sample_html = REPO_ROOT / "examples" / "sample_portal.html"
 
     for p_name, p_cfg in target_portals:
@@ -695,6 +772,10 @@ def run_daily_scan(
                 fallback_title="Principal Test Architect",
             )
             scraped.verification_status = f"Active (Daily Scan {hours}h Dry-Run)"
+            if not _is_within_lookback(scraped.posted_date, scraped.jd_text, hours, cfg.app.timezone):
+                skipped_stale += 1
+                portal_results.append({"portal": p_name, "status": "ok", "found": 0, "skipped_stale": 1})
+                continue
             ev = _evaluate_discovered_job(
                 scraped,
                 cfg=cfg,
@@ -702,7 +783,8 @@ def run_daily_scan(
                 router=router,
                 drive=drive,
                 tracker_rows=tracker_rows,
-                discovery_date=today_date_str(),
+                discovery_date=today_str,
+                skip_llm_if_duplicate=True,
             )
             results.append(ev)
             if ev["is_new"] or log_to_reports:
@@ -711,61 +793,70 @@ def run_daily_scan(
             continue
 
         portal_count = 0
-        try:
-            for search_url in p_cfg.search_urls[:2]:
-                scraped_listing = _scrape_url_with_fallback(
-                    cfg=cfg,
-                    url=search_url,
-                    portal=p_name,
-                    dry_run=router.dry_run,
-                )
-                links: list[dict[str, str]] = []
-                if p_cfg.driver == "bs4":
-                    try:
-                        html = Bs4Scraper().fetch_html(search_url)
-                        links = _extract_portal_job_links(html, search_url, limit=max_per_portal)
-                    except (httpx.HTTPError, RuntimeError, ValueError):
-                        links = []
-
-                if not links:
-                    ev = _evaluate_discovered_job(
-                        scraped_listing,
-                        cfg=cfg,
-                        db=db,
-                        router=router,
-                        drive=drive,
-                        tracker_rows=tracker_rows,
-                        discovery_date=today_date_str(),
-                    )
-                    results.append(ev)
-                    if ev["is_new"] or log_to_reports:
-                        logged_ids.append(int(ev["job_id"]))
-                    portal_count += 1
+        portal_stale = 0
+        link_errors: list[str] = []
+        for search_url in p_cfg.search_urls[:2]:
+            html = ""
+            try:
+                if p_cfg.driver == "ego-lite":
+                    html = EgoLiteScraper(cfg, dry_run=router.dry_run).fetch_html(search_url, portal=p_name)
                 else:
-                    for item in links[:max_per_portal]:
-                        child = _scrape_url_with_fallback(
-                            cfg=cfg,
-                            url=item["url"],
-                            portal=p_name,
-                            title=item["title"],
-                            dry_run=router.dry_run,
-                        )
-                        ev = _evaluate_discovered_job(
-                            child,
-                            cfg=cfg,
-                            db=db,
-                            router=router,
-                            drive=drive,
-                            tracker_rows=tracker_rows,
-                            discovery_date=today_date_str(),
-                        )
-                        results.append(ev)
-                        if ev["is_new"] or log_to_reports:
-                            logged_ids.append(int(ev["job_id"]))
-                        portal_count += 1
-            portal_results.append({"portal": p_name, "status": "ok", "found": portal_count})
-        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
-            portal_results.append({"portal": p_name, "status": "error", "reason": str(exc), "found": portal_count})
+                    html = Bs4Scraper().fetch_html(search_url)
+            except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+                link_errors.append(f"{search_url}: {exc}")
+                continue
+
+            links = _extract_portal_job_links(html, search_url, limit=max_per_portal) if html else []
+            if not links:
+                is_listing_url = any(tok in search_url.lower() for tok in ("search", "jobs-in-", "keywords=", "-jobs"))
+                if is_listing_url:
+                    continue
+                candidate_targets = [{"url": search_url, "title": ""}]
+            else:
+                candidate_targets = links[:max_per_portal]
+
+            for item in candidate_targets:
+                try:
+                    child = _scrape_url_with_fallback(
+                        cfg=cfg,
+                        url=item["url"],
+                        portal=p_name,
+                        title=item["title"],
+                        dry_run=router.dry_run,
+                    )
+                except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+                    link_errors.append(f"{item['url']}: {exc}")
+                    continue
+
+                if not _is_within_lookback(child.posted_date, child.jd_text, hours, cfg.app.timezone):
+                    portal_stale += 1
+                    skipped_stale += 1
+                    continue
+
+                ev = _evaluate_discovered_job(
+                    child,
+                    cfg=cfg,
+                    db=db,
+                    router=router,
+                    drive=drive,
+                    tracker_rows=tracker_rows,
+                    discovery_date=today_str,
+                    skip_llm_if_duplicate=True,
+                )
+                results.append(ev)
+                if ev["is_new"] or log_to_reports:
+                    logged_ids.append(int(ev["job_id"]))
+                portal_count += 1
+
+        portal_entry: dict[str, Any] = {
+            "portal": p_name,
+            "status": "partial_error" if link_errors and portal_count == 0 else "ok",
+            "found": portal_count,
+            "skipped_stale": portal_stale,
+        }
+        if link_errors:
+            portal_entry["errors"] = link_errors[:3]
+        portal_results.append(portal_entry)
 
     reports_res = None
     if log_to_reports and logged_ids:
@@ -775,7 +866,7 @@ def run_daily_scan(
     db.log_step_run(
         "daily_scan",
         "ok",
-        f"Daily scan ({hours}h): {len(results)} scanned, {new_count} new across {len(portal_results)} portals",
+        f"Daily scan ({hours}h): {len(results)} kept, {new_count} new, {skipped_stale} stale skipped across {len(portal_results)} portals",
     )
     return {
         "lookback_hours": hours,
@@ -784,6 +875,7 @@ def run_daily_scan(
         "processed": len(results),
         "new_imported": new_count,
         "updated": len(results) - new_count,
+        "skipped_stale": skipped_stale,
         "portal_results": portal_results,
         "jobs": results,
         "reports_log": reports_res,

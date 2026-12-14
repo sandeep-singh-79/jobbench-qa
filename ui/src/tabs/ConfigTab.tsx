@@ -553,6 +553,11 @@ export const ConfigTab: React.FC<Props> = ({
                     <div className="truncate">
                       <span className="font-semibold text-white">{name}</span>
                       <span className="ml-2 text-slate-400">{info.key_env || "local"}</span>
+                      {info.key_source === "shell_env" && (
+                        <span className="ml-1.5 rounded bg-amber-950/70 px-1.5 py-0.5 text-[10px] text-amber-300">
+                          shell_env
+                        </span>
+                      )}
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">

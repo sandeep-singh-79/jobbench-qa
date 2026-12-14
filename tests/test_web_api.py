@@ -316,3 +316,22 @@ def test_batch_discover_log_reports_and_daily_scan(tmp_path: Path):
     assert sjson["portals_scanned"] >= 1
     assert sjson["processed"] >= 1
     assert sjson["lookback_hours"] in (48, 72)
+
+    # Re-ingesting identical batch skips LLM calls via duplicate/hash fast-path
+    rebatch = client.post(
+        "/api/jobs/discover-batch",
+        json={"raw_findings": md_table, "log_to_reports": False},
+    )
+    assert rebatch.status_code == 200
+    assert rebatch.json()["new_imported"] == 0
+    assert all(j.get("llm_skipped") is True for j in rebatch.json()["jobs"])
+
+
+def test_lookback_filter_and_today_only_reports_batch(tmp_path: Path):
+    from src.pipeline import _is_within_lookback
+
+    assert _is_within_lookback("Posted 2 days ago", "", lookback_hours=72) is True
+    assert _is_within_lookback("Posted 2 days ago", "", lookback_hours=48) is True
+    assert _is_within_lookback("Posted 3 days ago", "", lookback_hours=48) is False
+    assert _is_within_lookback("Posted 1 week ago", "", lookback_hours=72) is False
+    assert _is_within_lookback("Just posted today", "", lookback_hours=48) is True

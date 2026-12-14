@@ -28,6 +28,20 @@ PORTAL_LOGIN_URLS: dict[str, str] = {
 }
 
 
+def _space_acquire_js(space_var: str = "SPACE") -> str:
+    """Reusable TaskSpace acquisition snippet preserving authenticated portal sessions."""
+    return (
+        f"const entry = (await listTaskSpaces()).find((s) => s.name === {space_var});\n"
+        f"const task = !entry\n"
+        f"  ? await createTaskSpace({space_var})\n"
+        f"  : entry.ownership === 'user'\n"
+        f"    ? await claimTaskSpace({space_var})\n"
+        f"    : entry.ownership === 'agentDelegatedToUser'\n"
+        f"      ? await takeOverTaskSpace({space_var})\n"
+        f"      : await useTaskSpace({space_var});\n"
+    )
+
+
 class EgoLiteScraper:
     """Wraps citrolabs/ego-lite for authenticated scraping and pre-submit form filling."""
 
@@ -161,15 +175,8 @@ class EgoLiteScraper:
         script = (
             f"const SPACE = {space_json};\n"
             f"const LOGIN_URL = {url_json};\n"
-            "const entry = (await listTaskSpaces()).find((s) => s.name === SPACE);\n"
-            "const task = !entry\n"
-            "  ? await createTaskSpace(SPACE)\n"
-            "  : entry.ownership === 'user'\n"
-            "    ? await claimTaskSpace(SPACE)\n"
-            "    : entry.ownership === 'agentDelegatedToUser'\n"
-            "      ? await takeOverTaskSpace(SPACE)\n"
-            "      : await useTaskSpace(SPACE);\n"
-            "const pages = await task.pages();\n"
+            + _space_acquire_js("SPACE")
+            + "const pages = await task.pages();\n"
             "const page = pages[0] || task.page('p1');\n"
             "await page.goto(LOGIN_URL);\n"
             "const tagFields = async () => await page.evaluate(() => {\n"
@@ -272,11 +279,36 @@ class EgoLiteScraper:
         )
         return res
 
-    def scrape_job(self, url: str, portal: str = "linkedin") -> ScrapedJob:
+    def fetch_html(self, url: str, portal: str = "linkedin") -> str:
+        """Fetch raw HTML inside the portal's persistent ego-browser Space."""
         assert_permitted("portal-scraper", "scrape_read")
         validate_scrape_target(url)
         session_info = self.ensure_local_session(portal)
         space = session_info["space"]
+        if self.dry_run or not self.is_available():
+            return ""
+        url_json = json.dumps(url)
+        space_json = json.dumps(space)
+        script = (
+            f"const SPACE = {space_json};\n"
+            + _space_acquire_js("SPACE")
+            + "const pages = await task.pages();\n"
+            + "const page = pages[0] || task.page('p1');\n"
+            + f"await page.goto({url_json});\n"
+            + "const html = await page.evaluate(() => document.documentElement.outerHTML);\n"
+            + "console.log('__HTML_START__' + JSON.stringify({ html }) + '__HTML_END__');\n"
+            + "await task.finish({ keep: [] });\n"
+        )
+        out = self._run_ego_nodejs(script)
+        if "__HTML_START__" in out and "__HTML_END__" in out:
+            payload_str = out.split("__HTML_START__", 1)[1].split("__HTML_END__", 1)[0]
+            return str(json.loads(payload_str).get("html", ""))
+        return out
+
+    def scrape_job(self, url: str, portal: str = "linkedin") -> ScrapedJob:
+        assert_permitted("portal-scraper", "scrape_read")
+        validate_scrape_target(url)
+        self.ensure_local_session(portal)
 
         if self.dry_run or not self.is_available():
             return ScrapedJob(
@@ -294,21 +326,7 @@ class EgoLiteScraper:
                 driver_used="ego-lite",
             )
 
-        url_json = json.dumps(url)
-        space_json = json.dumps(f"scrape-{space}")
-        script = (
-            f"const task = await createTaskSpace({space_json});\n"
-            "const page = task.page('p1');\n"
-            f"await page.goto({url_json});\n"
-            "const html = await page.evaluate(() => document.documentElement.outerHTML);\n"
-            "console.log('__HTML_START__' + JSON.stringify({ html }) + '__HTML_END__');\n"
-            "await task.finish({ keep: [] });\n"
-        )
-        out = self._run_ego_nodejs(script)
-        html = out
-        if "__HTML_START__" in out and "__HTML_END__" in out:
-            payload_str = out.split("__HTML_START__", 1)[1].split("__HTML_END__", 1)[0]
-            html = json.loads(payload_str).get("html", "")
+        html = self.fetch_html(url, portal=portal)
         parsed = strip_html_boilerplate(html, url=url)
         return ScrapedJob(
             title=parsed["title"] or "Quality Engineering Role",

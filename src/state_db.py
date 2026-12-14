@@ -10,14 +10,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 
 def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def today_date_str() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%d")
+def today_date_str(timezone_name: str = "Asia/Kolkata") -> str:
+    return datetime.now(ZoneInfo(timezone_name)).strftime("%Y-%m-%d")
 
 
 def make_dedup_key(company: str, title: str, external_id: str = "", url: str = "") -> str:
@@ -365,7 +366,7 @@ class StateDB:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             return self._hydrate_job(row) if row else None
 
-    def list_jobs(self, status: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+    def list_jobs(self, status: str | None = None, limit: int = 500) -> list[dict[str, Any]]:
         with self._connect() as conn:
             if status:
                 rows = conn.execute(

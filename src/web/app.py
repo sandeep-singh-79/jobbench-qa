@@ -139,9 +139,10 @@ def create_app(
         }
 
     @app.get("/api/jobs")
-    def api_list_jobs(status: str | None = None) -> dict[str, Any]:
+    def api_list_jobs(status: str | None = None, limit: int = 500) -> dict[str, Any]:
         ctx = get_ctx()
-        return {"jobs": ctx.db.list_jobs(status=status)}
+        safe_limit = max(1, min(limit, 2000))
+        return {"jobs": ctx.db.list_jobs(status=status, limit=safe_limit)}
 
     @app.get("/api/activity")
     def api_activity(limit: int = 12) -> dict[str, Any]:

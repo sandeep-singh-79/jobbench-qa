@@ -270,16 +270,21 @@ class GoogleDriveClient:
             "Submit application with tailored CV & Cover Letter." if app_status != "Applied" else "Application submitted; monitor for screening callback.",
         ]
 
-    def _batch_sheet_op(self, sheet_id: str, op: str, cell_range: str, row_values: list[str]) -> None:
-        """Execute strict JSON batch write/append (avoids comma/pipe escaping issues)."""
-        payload = [{"op": op, "range": cell_range, "data": [row_values]}]
+    def _batch_sheet_ops(self, sheet_id: str, ops: list[dict[str, Any]]) -> None:
+        """Execute strict JSON batch write/append operations in one CLI invocation."""
+        if not ops:
+            return
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tmp:
-            json.dump(payload, tmp)
+            json.dump(ops, tmp)
             tmp_path = Path(tmp.name)
         try:
             self._run_cli(["gsheets", "mutate", "batch", sheet_id, "-f", str(tmp_path)])
         finally:
             tmp_path.unlink(missing_ok=True)
+
+    def _batch_sheet_op(self, sheet_id: str, op: str, cell_range: str, row_values: list[str]) -> None:
+        """Execute strict JSON batch write/append (avoids comma/pipe escaping issues)."""
+        self._batch_sheet_ops(sheet_id, [{"op": op, "range": cell_range, "data": [row_values]}])
 
     def _upsert_sheet_row(
         self,
@@ -349,30 +354,35 @@ class GoogleDriveClient:
             "row": row_values,
         }
 
-    def log_daily_report_row(
+    def log_daily_report_rows_batch(
         self,
-        job: dict[str, Any],
+        jobs: list[dict[str, Any]],
         note: str = "",
         tab_date: str | None = None,
     ) -> dict[str, Any]:
-        """Upsert a surfaced or active job into the daily tab of QA Leadership Job Reports - 2026 (A:I)."""
+        """Upsert multiple surfaced/active jobs into today's Daily Report tab in ONE batch CLI call."""
         assert_permitted("gdrive-tracker-sync", "gsheets_write_targeted")
         if not self.cfg.google_drive.preserve_dashboard_charts:
             raise RuntimeError("preserve_dashboard_charts invariant must remain True.")
+        if not jobs:
+            return {"synced": True, "dry_run": self.dry_run, "daily_tab": "", "actions": [], "daily_rows": []}
 
         tab_name = format_report_tab_name(tab_date or today_date_str())
         summary_suffix = f" | {note}" if note else ""
-        daily_cols_ah = [
-            sanitize_sheet_cell(job.get("company", "")),
-            sanitize_sheet_cell(job.get("title", "")),
-            sanitize_sheet_cell(f"{job.get('location', '')} ({job.get('work_mode', '')})"),
-            sanitize_sheet_cell(job.get("portal", "")),
-            sanitize_sheet_cell(job.get("salary", "Undisclosed")),
-            sanitize_sheet_cell(job.get("posted_date", today_date_str())),
-            sanitize_sheet_cell(job.get("url", "")),
-            sanitize_sheet_cell(
-                f"{job.get('verification_status', 'Active')} — Fit {job.get('fit_score', 0)}/10{summary_suffix}"
-            ),
+        prepared: list[list[str]] = [
+            [
+                sanitize_sheet_cell(job.get("company", "")),
+                sanitize_sheet_cell(job.get("title", "")),
+                sanitize_sheet_cell(f"{job.get('location', '')} ({job.get('work_mode', '')})"),
+                sanitize_sheet_cell(job.get("portal", "")),
+                sanitize_sheet_cell(job.get("salary", "Undisclosed")),
+                sanitize_sheet_cell(job.get("posted_date", today_date_str())),
+                sanitize_sheet_cell(job.get("url", "")),
+                sanitize_sheet_cell(
+                    f"{job.get('verification_status', 'Active')} — Fit {job.get('fit_score', 0)}/10{summary_suffix}"
+                ),
+            ]
+            for job in jobs
         ]
 
         if self.dry_run:
@@ -381,7 +391,9 @@ class GoogleDriveClient:
                 "dry_run": True,
                 "reports_sheet": self.cfg.google_drive.reports_sheet_title,
                 "daily_tab": tab_name,
-                "daily_row": daily_cols_ah,
+                "daily_row": prepared[0],
+                "daily_rows": prepared,
+                "actions": [f"dryrun:{tab_name}" for _ in prepared],
             }
 
         reports_id = self.resolve_file_id(
@@ -400,40 +412,54 @@ class GoogleDriveClient:
                 self._batch_sheet_op(reports_id, "write", f"'{tab_name}'!A1:I1", tmpl_headers[0])
 
         existing_daily = self._read_sheet_rows(reports_id, f"'{tab_name}'!A1:H200")
-        matched_row_num = None
-        comp_l = daily_cols_ah[0].strip().lower()
-        title_l = daily_cols_ah[1].strip().lower()
+        index_by_key: dict[tuple[str, str], int] = {}
         for idx, row in enumerate(existing_daily[1:], start=2):
             r_comp = str(row[0]).strip().lower() if len(row) > 0 else ""
             r_title = str(row[1]).strip().lower() if len(row) > 1 else ""
-            if r_comp == comp_l and r_title == title_l:
-                matched_row_num = idx
-                break
+            if r_comp and r_title:
+                index_by_key[(r_comp, r_title)] = idx
 
-        if matched_row_num is not None:
-            daily_action = f"updated:'{tab_name}'!A{matched_row_num}:H{matched_row_num}"
-            self._batch_sheet_op(
-                reports_id, "write", f"'{tab_name}'!A{matched_row_num}:H{matched_row_num}", daily_cols_ah
-            )
-        else:
-            formula_row = max(2, len(existing_daily) + 1)
-            daily_action = f"appended:'{tab_name}'!A{formula_row}:I{formula_row}"
-            lookup_formula = (
-                f'=IF(A{formula_row}="", "", '
-                f"IFERROR(INDEX(FILTER('Tracker Sync'!$E$2:$E$200, ('Tracker Sync'!$A$2:$A$200=B{formula_row})*('Tracker Sync'!$B$2:$B$200=A{formula_row})), 1), "
-                f"IFERROR(INDEX(FILTER('Tracker Sync'!$E$2:$E$200, 'Tracker Sync'!$B$2:$B$200=A{formula_row}), 1), \"Not Applied\")))"
-            )
-            self._batch_sheet_op(
-                reports_id, "write", f"'{tab_name}'!A{formula_row}:I{formula_row}", [*daily_cols_ah, lookup_formula]
-            )
+        next_row = max(2, len(existing_daily) + 1)
+        ops: list[dict[str, Any]] = []
+        actions: list[str] = []
+        for cols_ah in prepared:
+            key = (cols_ah[0].strip().lower(), cols_ah[1].strip().lower())
+            matched_row_num = index_by_key.get(key)
+            if matched_row_num is not None:
+                rng = f"'{tab_name}'!A{matched_row_num}:H{matched_row_num}"
+                ops.append({"op": "write", "range": rng, "data": [cols_ah]})
+                actions.append(f"updated:{rng}")
+            else:
+                formula_row = next_row
+                next_row += 1
+                index_by_key[key] = formula_row
+                rng = f"'{tab_name}'!A{formula_row}:I{formula_row}"
+                lookup_formula = (
+                    f'=IF(A{formula_row}="", "", '
+                    f"IFERROR(INDEX(FILTER('Tracker Sync'!$E$2:$E$200, ('Tracker Sync'!$A$2:$A$200=B{formula_row})*('Tracker Sync'!$B$2:$B$200=A{formula_row})), 1), "
+                    f"IFERROR(INDEX(FILTER('Tracker Sync'!$E$2:$E$200, 'Tracker Sync'!$B$2:$B$200=A{formula_row}), 1), \"Not Applied\")))"
+                )
+                ops.append({"op": "write", "range": rng, "data": [[*cols_ah, lookup_formula]]})
+                actions.append(f"appended:{rng}")
 
+        self._batch_sheet_ops(reports_id, ops)
         return {
             "synced": True,
             "dry_run": False,
             "reports_sheet_id": reports_id,
             "daily_tab": tab_name,
-            "daily_action": daily_action,
+            "daily_action": actions[-1] if actions else "",
+            "actions": actions,
         }
+
+    def log_daily_report_row(
+        self,
+        job: dict[str, Any],
+        note: str = "",
+        tab_date: str | None = None,
+    ) -> dict[str, Any]:
+        """Upsert a single surfaced or active job into today's Daily Report tab (A:I)."""
+        return self.log_daily_report_rows_batch([job], note=note, tab_date=tab_date)
 
     def sync_reports_workbook(self, job: dict[str, Any], drive_folder_path: str) -> dict[str, Any]:
         """Targeted sync to QA Leadership Job Reports - 2026 (Tracker Sync + Daily Report tab)."""
