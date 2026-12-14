@@ -187,7 +187,10 @@ def create_app(
         new_status = mapping[req.action]
         ctx.db.update_job_fields(job_id, status=new_status)
         ctx.db.log_step_run("decision", "ok", f"Human action: {req.action} -> {new_status}", job_id=job_id)
-        return {"job_id": job_id, "status": new_status}
+        sync_res = None
+        if req.action == "mark_applied" and job.get("cv_path") and job.get("cover_letter_path"):
+            sync_res = run_sync(job_id=job_id, cfg=ctx.cfg, db=ctx.db, drive=ctx.drive)
+        return {"job_id": job_id, "status": new_status, "sync": sync_res}
 
     @app.post("/api/jobs/{job_id}/generate")
     def api_generate(job_id: int, req: GenerateRequest | None = None) -> dict[str, Any]:
@@ -195,7 +198,7 @@ def create_app(
         if req and req.archetype:
             ctx.db.update_job_fields(job_id, archetype=req.archetype)
         try:
-            return run_generate(job_id=job_id, cfg=ctx.cfg, db=ctx.db, router=ctx.router)
+            return run_generate(job_id=job_id, cfg=ctx.cfg, db=ctx.db, router=ctx.router, drive=ctx.drive)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -209,6 +212,7 @@ def create_app(
                 db=ctx.db,
                 router=ctx.router,
                 auto_revise=req.auto_revise if req else True,
+                drive=ctx.drive,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -248,10 +252,10 @@ def create_app(
         )
         jid = int(disc["job_id"])
         ctx.db.update_job_fields(jid, status="approved")
-        gen = run_generate(job_id=jid, cfg=ctx.cfg, db=ctx.db, router=ctx.router)
-        rev = run_review(job_id=jid, cfg=ctx.cfg, db=ctx.db, router=ctx.router, auto_revise=True)
-        sync_res = None
-        if rev["passed"]:
+        gen = run_generate(job_id=jid, cfg=ctx.cfg, db=ctx.db, router=ctx.router, drive=ctx.drive)
+        rev = run_review(job_id=jid, cfg=ctx.cfg, db=ctx.db, router=ctx.router, auto_revise=True, drive=ctx.drive)
+        sync_res = rev.get("auto_sync")
+        if rev["passed"] and sync_res is None:
             sync_res = run_sync(job_id=jid, cfg=ctx.cfg, db=ctx.db, drive=ctx.drive)
         return {"discover": disc, "generate": gen, "review": rev, "sync": sync_res}
 

@@ -71,18 +71,18 @@ export const SyncPrefillTab: React.FC<Props> = ({
       {current && (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 text-xs space-y-2">
-            <h3 className="text-sm font-semibold text-white">Google Drive & Tracker Sync Status</h3>
+            <h3 className="text-sm font-semibold text-white">Google Drive & Dual-Workbook Sync</h3>
             <div>
-              Tracker Synced: <strong>{current.tracker_synced ? "YES" : "NO"}</strong>
+              Tracker &amp; QA Reports Synced: <strong>{current.tracker_synced ? "YES (Tracker + QA Reports)" : "NO"}</strong>
             </div>
             <div>
-              Drive Folder:{" "}
+              Drive Folder (<code>job_applications/</code>):{" "}
               {current.drive_folder_url ? (
                 <a href={current.drive_folder_url} target="_blank" rel="noreferrer" className="text-sky-400 underline">
                   {current.drive_folder_url} <ExternalLink className="inline h-3 w-3" />
                 </a>
               ) : (
-                "Pending sync"
+                "Pending sync (auto-runs on >= 7.0 pass)"
               )}
             </div>
             <div className="text-slate-400">CV URL: {current.drive_cv_url || "-"}</div>

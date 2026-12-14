@@ -1,19 +1,28 @@
-"""Google Drive and Google Sheets adapter (dual ID + exact-title resolution, targeted row ops)."""
+"""Google Drive and Google Sheets adapter (Drive-native fetch, upload, Tracker & Reports sync)."""
 
 from __future__ import annotations
 
 import json
 import subprocess
+import tempfile
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from src.config import AppConfig, load_env_dict
+from src.config import AppConfig, load_env_dict, resolve_path
 from src.permissions import assert_permitted
 from src.state_db import today_date_str
 
 
+def format_report_tab_name(date_str: str | None = None) -> str:
+    """Format YYYY-MM-DD as 'Dec 14, 2026' matching QA Leadership Job Reports tabs."""
+    target = date_str or today_date_str()
+    dt = datetime.strptime(target, "%Y-%m-%d")
+    return f"{dt.strftime('%b')} {dt.day}, {dt.year}"
+
+
 class GoogleDriveClient:
-    """Thin adapter around gdrive / gsheets CLIs with safe --dry-run simulation."""
+    """Thin adapter around gdrive / gsheets CLIs with Drive-native fetch & safe --dry-run."""
 
     def __init__(self, cfg: AppConfig, dry_run: bool | None = None, env_path: Path | None = None) -> None:
         self.cfg = cfg
@@ -42,6 +51,74 @@ class GoogleDriveClient:
             return None
         return None
 
+    def _fetch_drive_file_cached(
+        self,
+        env_var: str,
+        exact_title: str,
+        cache_filename: str,
+    ) -> Path | None:
+        """Download Drive file to local cache only if missing or modifiedTime changed."""
+        if self.dry_run or not self.cfg.google_drive.drive_native:
+            return None
+        file_id = self.resolve_file_id(env_var, exact_title)
+        if not file_id:
+            return None
+
+        cache_dir = resolve_path(self.cfg.google_drive.drive_cache_dir)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        target_path = cache_dir / cache_filename
+        meta_path = cache_dir / f"{cache_filename}.meta.json"
+
+        try:
+            info_raw = self._run_cli(["gdrive", "readonly", "info", file_id, "--json"])
+            info = json.loads(info_raw)
+            remote_mtime = str(info.get("modifiedTime", ""))
+            if target_path.exists() and meta_path.exists():
+                cached_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if cached_meta.get("id") == file_id and cached_meta.get("modifiedTime") == remote_mtime:
+                    return target_path
+
+            self._run_cli(["gdrive", "readonly", "download", file_id, "--out", str(target_path)])
+            meta_path.write_text(
+                json.dumps({"id": file_id, "modifiedTime": remote_mtime, "name": info.get("name", exact_title)}),
+                encoding="utf-8",
+            )
+            return target_path
+        except (RuntimeError, json.JSONDecodeError, OSError):
+            return target_path if target_path.exists() else None
+
+    def fetch_master_cv(self) -> Path:
+        """Resolve Master CV from Google Drive when drive_native=True, with local fallback."""
+        assert_permitted("cv-coverletter-builder", "master_cv_read")
+        cached = self._fetch_drive_file_cached(
+            self.cfg.google_drive.master_cv_id_env,
+            self.cfg.google_drive.master_cv_title,
+            "master_cv_drive.docx",
+        )
+        if cached is not None and cached.exists():
+            return cached
+        return resolve_path(self.cfg.candidate.master_cv_local_fallback)
+
+    def fetch_master_prompt(self) -> str | None:
+        """Fetch Daily_Job_Application_Master_Prompt.md from Drive when drive_native=True."""
+        assert_permitted("job-discovery-triage", "gdrive_read")
+        cached = self._fetch_drive_file_cached(
+            self.cfg.google_drive.master_prompt_id_env,
+            self.cfg.google_drive.master_prompt_title,
+            "Daily_Job_Application_Master_Prompt.md",
+        )
+        if cached is not None and cached.exists():
+            return cached.read_text(encoding="utf-8", errors="ignore")
+        return None
+
+    def _read_sheet_rows(self, sheet_id: str, cell_range: str) -> list[list[str]]:
+        try:
+            out = self._run_cli(["gsheets", "readonly", "read", sheet_id, cell_range, "--json"])
+            rows = json.loads(out)
+            return rows if isinstance(rows, list) else []
+        except (RuntimeError, json.JSONDecodeError):
+            return []
+
     def fetch_existing_tracker_rows(self) -> list[dict[str, str]]:
         """Read-only lookup of Job Application Tracker - 2026 for duplicate checks."""
         assert_permitted("job-discovery-triage", "gsheets_read")
@@ -53,23 +130,16 @@ class GoogleDriveClient:
         )
         if not sheet_id:
             return []
-        try:
-            out = self._run_cli(
-                ["gsheets", "readonly", "read", sheet_id, self.cfg.google_drive.tracker_append_range, "--json"]
-            )
-            rows = json.loads(out)
-            if not rows or len(rows) < 2:
-                return []
-            headers = rows[0]
-            results: list[dict[str, str]] = []
-            for row in rows[1:]:
-                if not any(str(c).strip() for c in row):
-                    continue
-                item = {str(headers[i]): str(row[i]) if i < len(row) else "" for i in range(len(headers))}
-                results.append(item)
-            return results
-        except (RuntimeError, json.JSONDecodeError, KeyError):
+        rows = self._read_sheet_rows(sheet_id, self.cfg.google_drive.tracker_append_range)
+        if len(rows) < 2:
             return []
+        headers = rows[0]
+        results: list[dict[str, str]] = []
+        for row in rows[1:]:
+            if not any(str(c).strip() for c in row):
+                continue
+            results.append({str(headers[i]): str(row[i]) if i < len(row) else "" for i in range(len(headers))})
+        return results
 
     def ensure_folder(self, parent_id: str, name: str) -> str:
         assert_permitted("gdrive-tracker-sync", "gdrive_write")
@@ -89,9 +159,10 @@ class GoogleDriveClient:
         company_folder_name: str,
         cv_path: Path,
         cover_letter_path: Path,
+        audit_notes_path: Path | None = None,
         date_str: str | None = None,
     ) -> dict[str, str]:
-        """Upload staged CV & Cover Letter to job_applications/<YYYY-MM-DD>/<Company_Name>/."""
+        """Upload staged CV, Cover Letter, and optional Audit Notes to job_applications/<YYYY-MM-DD>/<Company>/."""
         assert_permitted("gdrive-tracker-sync", "gdrive_write")
         date_folder = date_str or today_date_str()
         if self.dry_run:
@@ -100,6 +171,7 @@ class GoogleDriveClient:
                 "folder_url": base,
                 "cv_url": f"https://docs.google.com/document/d/dryrun-{cv_path.stem}",
                 "cover_letter_url": f"https://docs.google.com/document/d/dryrun-{cover_letter_path.stem}",
+                "audit_notes_url": f"https://drive.google.com/file/d/dryrun-audit-{company_folder_name}" if audit_notes_path else "",
             }
 
         root_id = self.resolve_file_id(
@@ -114,29 +186,88 @@ class GoogleDriveClient:
 
         cv_res = json.loads(self._run_cli(["gdrive", "mutate", "upload", str(cv_path), "--parent", comp_id, "--json"]))
         cl_res = json.loads(self._run_cli(["gdrive", "mutate", "upload", str(cover_letter_path), "--parent", comp_id, "--json"]))
+        audit_url = ""
+        if audit_notes_path and audit_notes_path.exists():
+            audit_res = json.loads(
+                self._run_cli(["gdrive", "mutate", "upload", str(audit_notes_path), "--parent", comp_id, "--json"])
+            )
+            audit_url = audit_res.get("webViewLink", "")
         return {
             "folder_url": f"https://drive.google.com/drive/folders/{comp_id}",
             "cv_url": cv_res.get("webViewLink", f"https://drive.google.com/file/d/{cv_res.get('id', '')}/view"),
             "cover_letter_url": cl_res.get("webViewLink", f"https://drive.google.com/file/d/{cl_res.get('id', '')}/view"),
+            "audit_notes_url": audit_url,
         }
 
-    def sync_tracker_row(self, job: dict[str, Any], drive_folder_path: str) -> dict[str, Any]:
-        """Targeted row append on Job Application Tracker - 2026 (never touches charts)."""
-        assert_permitted("gdrive-tracker-sync", "gsheets_write_targeted")
-        if not self.cfg.google_drive.preserve_dashboard_charts:
-            raise RuntimeError("preserve_dashboard_charts invariant must remain True.")
-
-        row_values = [
+    @staticmethod
+    def _build_tracker_row(job: dict[str, Any], drive_folder_path: str) -> list[str]:
+        status_map = {
+            "ready_to_sync": "Ready to Apply",
+            "synced": "Ready to Apply",
+            "prefilled_awaiting_submit": "Ready to Apply",
+            "applied": "Applied",
+            "hold": "Decision Pending",
+            "discarded": "Discarded",
+        }
+        raw_status = str(job.get("status", "ready_to_sync"))
+        app_status = status_map.get(raw_status, raw_status)
+        return [
             str(job.get("title", "")),
             str(job.get("company", "")),
             f"{job.get('location', '')} ({job.get('work_mode', '')})".strip(),
             f"{job.get('portal', '')} ({job.get('url', '')})".strip(),
-            "Ready to Apply" if job.get("status") in ("ready_to_sync", "synced") else str(job.get("status", "Ready to Apply")),
-            today_date_str(),
+            app_status,
+            format_report_tab_name(today_date_str()),
             f"Fit {job.get('fit_score', 0)}/10 | {drive_folder_path}",
-            "Submit application with staged tailored CV & Cover Letter.",
+            "Submit application with tailored CV & Cover Letter." if app_status != "Applied" else "Application submitted; monitor for screening callback.",
         ]
 
+    def _batch_sheet_op(self, sheet_id: str, op: str, cell_range: str, row_values: list[str]) -> None:
+        """Execute strict JSON batch write/append (avoids comma/pipe escaping issues)."""
+        payload = [{"op": op, "range": cell_range, "data": [row_values]}]
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tmp:
+            json.dump(payload, tmp)
+            tmp_path = Path(tmp.name)
+        try:
+            self._run_cli(["gsheets", "mutate", "batch", sheet_id, "-f", str(tmp_path)])
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    def _upsert_sheet_row(
+        self,
+        sheet_id: str,
+        tab_name: str,
+        start_col: str,
+        end_col: str,
+        header_row_num: int,
+        match_col_indices: tuple[int, int],
+        row_values: list[str],
+    ) -> str:
+        """Update existing matching row in place or append cleanly (never overwrites unrelated columns)."""
+        read_range = f"'{tab_name}'!{start_col}{header_row_num}:{end_col}250"
+        existing = self._read_sheet_rows(sheet_id, read_range)
+        key_a = row_values[match_col_indices[0]].strip().lower()
+        key_b = row_values[match_col_indices[1]].strip().lower()
+
+        for idx, row in enumerate(existing[1:], start=header_row_num + 1):
+            col_a = str(row[match_col_indices[0]]).strip().lower() if len(row) > match_col_indices[0] else ""
+            col_b = str(row[match_col_indices[1]]).strip().lower() if len(row) > match_col_indices[1] else ""
+            if col_a == key_a and col_b == key_b:
+                target_range = f"'{tab_name}'!{start_col}{idx}:{end_col}{idx}"
+                self._batch_sheet_op(sheet_id, "write", target_range, row_values)
+                return f"updated:{target_range}"
+
+        append_range = f"'{tab_name}'!{start_col}{header_row_num}:{end_col}250"
+        self._batch_sheet_op(sheet_id, "append", append_range, row_values)
+        return f"appended:{append_range}"
+
+    def sync_tracker_row(self, job: dict[str, Any], drive_folder_path: str) -> dict[str, Any]:
+        """Targeted row upsert on Job Application Tracker - 2026 (never touches charts)."""
+        assert_permitted("gdrive-tracker-sync", "gsheets_write_targeted")
+        if not self.cfg.google_drive.preserve_dashboard_charts:
+            raise RuntimeError("preserve_dashboard_charts invariant must remain True.")
+
+        row_values = self._build_tracker_row(job, drive_folder_path)
         if self.dry_run:
             return {
                 "synced": True,
@@ -153,12 +284,113 @@ class GoogleDriveClient:
         if not sheet_id:
             raise RuntimeError("Could not resolve Job Application Tracker - 2026 spreadsheet ID.")
 
-        escaped = "|".join(v.replace(",", "\\,") for v in row_values)
-        self._run_cli(["gsheets", "mutate", "append", sheet_id, self.cfg.google_drive.tracker_append_range, escaped])
+        action = self._upsert_sheet_row(
+            sheet_id=sheet_id,
+            tab_name=self.cfg.google_drive.tracker_tab,
+            start_col="B",
+            end_col="I",
+            header_row_num=22,
+            match_col_indices=(0, 1),
+            row_values=row_values,
+        )
         return {
             "synced": True,
             "dry_run": False,
             "tracker_sheet_id": sheet_id,
-            "range": self.cfg.google_drive.tracker_append_range,
+            "action": action,
             "row": row_values,
+        }
+
+    def sync_reports_workbook(self, job: dict[str, Any], drive_folder_path: str) -> dict[str, Any]:
+        """Targeted sync to QA Leadership Job Reports - 2026 (Tracker Sync + Daily Report tab)."""
+        assert_permitted("gdrive-tracker-sync", "gsheets_write_targeted")
+        if not self.cfg.google_drive.preserve_dashboard_charts:
+            raise RuntimeError("preserve_dashboard_charts invariant must remain True.")
+
+        tracker_row = self._build_tracker_row(job, drive_folder_path)
+        tab_name = format_report_tab_name(today_date_str())
+        daily_cols_ah = [
+            str(job.get("company", "")),
+            str(job.get("title", "")),
+            f"{job.get('location', '')} ({job.get('work_mode', '')})".strip(),
+            str(job.get("portal", "")),
+            str(job.get("salary", "Undisclosed")),
+            str(job.get("posted_date", today_date_str())),
+            str(job.get("url", "")),
+            f"{job.get('verification_status', 'Active')} — Fit {job.get('fit_score', 0)}/10 | {drive_folder_path}",
+        ]
+
+        if self.dry_run:
+            return {
+                "synced": True,
+                "dry_run": True,
+                "reports_sheet": self.cfg.google_drive.reports_sheet_title,
+                "tracker_sync_tab": self.cfg.google_drive.reports_sync_tab,
+                "daily_tab": tab_name,
+                "tracker_sync_row": tracker_row,
+                "daily_row": daily_cols_ah,
+            }
+
+        reports_id = self.resolve_file_id(
+            self.cfg.google_drive.reports_sheet_id_env,
+            self.cfg.google_drive.reports_sheet_title,
+        )
+        if not reports_id:
+            raise RuntimeError("Could not resolve QA Leadership Job Reports - 2026 spreadsheet ID.")
+
+        # 1. Mirror into Tracker Sync!A1:H250 (never touches col J notices)
+        sync_action = self._upsert_sheet_row(
+            sheet_id=reports_id,
+            tab_name=self.cfg.google_drive.reports_sync_tab,
+            start_col="A",
+            end_col="H",
+            header_row_num=1,
+            match_col_indices=(0, 1),
+            row_values=tracker_row,
+        )
+
+        # 2. Ensure daily tab exists (copy Report Template header if needed) and upsert A:H + col I formula
+        sheets_meta = json.loads(self._run_cli(["gsheets", "readonly", "list-sheets", reports_id, "--json"]))
+        titles = {s.get("title") for s in sheets_meta if isinstance(s, dict)}
+        if tab_name not in titles:
+            self._run_cli(["gsheets", "mutate", "add-sheet", reports_id, "--title", tab_name])
+            tmpl_headers = self._read_sheet_rows(reports_id, f"'{self.cfg.google_drive.reports_template_tab}'!A1:I1")
+            if tmpl_headers:
+                self._batch_sheet_op(reports_id, "write", f"'{tab_name}'!A1:I1", tmpl_headers[0])
+
+        existing_daily = self._read_sheet_rows(reports_id, f"'{tab_name}'!A1:H200")
+        matched_row_num = None
+        comp_l = daily_cols_ah[0].strip().lower()
+        title_l = daily_cols_ah[1].strip().lower()
+        for idx, row in enumerate(existing_daily[1:], start=2):
+            r_comp = str(row[0]).strip().lower() if len(row) > 0 else ""
+            r_title = str(row[1]).strip().lower() if len(row) > 1 else ""
+            if r_comp == comp_l and r_title == title_l:
+                matched_row_num = idx
+                break
+
+        if matched_row_num is not None:
+            daily_action = f"updated:'{tab_name}'!A{matched_row_num}:H{matched_row_num}"
+            self._batch_sheet_op(
+                reports_id, "write", f"'{tab_name}'!A{matched_row_num}:H{matched_row_num}", daily_cols_ah
+            )
+        else:
+            formula_row = max(2, len(existing_daily) + 1)
+            daily_action = f"appended:'{tab_name}'!A{formula_row}:I{formula_row}"
+            lookup_formula = (
+                f'=IF(A{formula_row}="", "", '
+                f"IFERROR(INDEX(FILTER('Tracker Sync'!$E$2:$E$200, ('Tracker Sync'!$A$2:$A$200=B{formula_row})*('Tracker Sync'!$B$2:$B$200=A{formula_row})), 1), "
+                f"IFERROR(INDEX(FILTER('Tracker Sync'!$E$2:$E$200, 'Tracker Sync'!$B$2:$B$200=A{formula_row}), 1), \"Not Applied\")))"
+            )
+            self._batch_sheet_op(
+                reports_id, "write", f"'{tab_name}'!A{formula_row}:I{formula_row}", [*daily_cols_ah, lookup_formula]
+            )
+
+        return {
+            "synced": True,
+            "dry_run": False,
+            "reports_sheet_id": reports_id,
+            "tracker_sync_action": sync_action,
+            "daily_tab": tab_name,
+            "daily_action": daily_action,
         }

@@ -112,6 +112,11 @@ class GoogleDriveConfig(BaseModel):
     reports_template_tab: str = "Report Template"
     reports_dashboard_tab: str = "Dashboard"
     preserve_dashboard_charts: bool = True
+    drive_native: bool = True
+    auto_sync_on_pass: bool = True
+    cleanup_local_after_sync: bool = False
+    sync_reports_workbook: bool = True
+    drive_cache_dir: str = "data/.drive_cache"
 
 
 class AppSection(BaseModel):

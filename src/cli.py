@@ -159,7 +159,7 @@ def generate(
 ) -> None:
     """Phase B1: Generate tailored .docx CV and Cover Letter inside staging/."""
     ctx = build_runtime(config_path, dry_run)
-    result = run_generate(job_id=job_id, cfg=ctx.cfg, db=ctx.db, router=ctx.router, force=force)
+    result = run_generate(job_id=job_id, cfg=ctx.cfg, db=ctx.db, router=ctx.router, force=force, drive=ctx.drive)
     console.print_json(json.dumps(result))
 
 
@@ -172,7 +172,14 @@ def review(
 ) -> None:
     """Phase B2: Run strictly read-only Recruiter Red-Team Gate (>= 7.0, <= 2 loops)."""
     ctx = build_runtime(config_path, dry_run)
-    result = run_review(job_id=job_id, cfg=ctx.cfg, db=ctx.db, router=ctx.router, auto_revise=not no_auto_revise)
+    result = run_review(
+        job_id=job_id,
+        cfg=ctx.cfg,
+        db=ctx.db,
+        router=ctx.router,
+        auto_revise=not no_auto_revise,
+        drive=ctx.drive,
+    )
     console.print_json(json.dumps(result))
 
 

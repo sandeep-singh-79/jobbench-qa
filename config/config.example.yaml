@@ -284,3 +284,8 @@ google_drive:
   reports_template_tab: "Report Template"
   reports_dashboard_tab: "Dashboard"
   preserve_dashboard_charts: true
+  drive_native: true                     # Stream Master CV/Prompt directly from Drive when modified
+  auto_sync_on_pass: true                # Auto-upload to Drive + Sheets once Phase B2 passes >= 7.0
+  cleanup_local_after_sync: false        # Set true to delete local staging/ after upload
+  sync_reports_workbook: true            # Mirror Tracker Sync + Daily Tab in QA Leadership Job Reports
+  drive_cache_dir: "data/.drive_cache"

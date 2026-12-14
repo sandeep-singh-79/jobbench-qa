@@ -315,6 +315,7 @@ def run_generate(
     audit_notes: str = "",
     forbidden_terms: list[str] | None = None,
     force: bool = False,
+    drive: GoogleDriveClient | None = None,
 ) -> dict[str, Any]:
     """Phase B1: Generate tailored CV & Cover Letter .docx strictly inside staging/."""
     job = db.get_job(job_id)
@@ -324,7 +325,11 @@ def run_generate(
         raise ValueError(
             f"Job {job_id} status is '{job.get('status')}'. Approve job for prep before Phase B generation."
         )
-    master_cv = resolve_master_cv_path(cfg)
+    master_cv = (
+        drive.fetch_master_cv()
+        if (drive is not None and cfg.google_drive.drive_native)
+        else resolve_master_cv_path(cfg)
+    )
     staging_root = resolve_path(cfg.storage.staging_dir)
     return generate_staged_documents(
         job=job,
@@ -344,6 +349,7 @@ def run_review(
     db: StateDB,
     router: LLMRouter,
     auto_revise: bool = True,
+    drive: GoogleDriveClient | None = None,
 ) -> dict[str, Any]:
     """Phase B2: Strictly read-only Recruiter Red-Team Gate (<= max_review_loops, >= threshold)."""
     job = db.get_job(job_id)
@@ -473,9 +479,14 @@ def run_review(
             break
         if auto_revise and loop_num < max_loops:
             # Hand back to cv-coverletter-builder for Loop 2 revision
+            master_cv = (
+                drive.fetch_master_cv()
+                if (drive is not None and cfg.google_drive.drive_native)
+                else resolve_master_cv_path(cfg)
+            )
             generate_staged_documents(
                 job=job,
-                master_cv_path=resolve_master_cv_path(cfg),
+                master_cv_path=master_cv,
                 staging_root=staging_root,
                 cfg=cfg,
                 router=router,
@@ -490,6 +501,10 @@ def run_review(
         f"Loop {final['loop_number']} score={final['score']}/10",
         job_id=job_id,
     )
+    auto_sync_res = None
+    if final["passed"] and drive is not None and cfg.google_drive.auto_sync_on_pass:
+        auto_sync_res = run_sync(job_id=job_id, cfg=cfg, db=db, drive=drive)
+
     return {
         "job_id": job_id,
         "passed": final["passed"],
@@ -497,6 +512,7 @@ def run_review(
         "loops_count": len(loops_executed),
         "max_review_loops": max_loops,
         "loops": loops_executed,
+        "auto_sync": auto_sync_res,
     }
 
 
@@ -506,38 +522,62 @@ def run_sync(
     db: StateDB,
     drive: GoogleDriveClient,
 ) -> dict[str, Any]:
-    """Phase C1: Upload approved staging/ files to Drive and append targeted Tracker row."""
+    """Phase C1: Upload approved staging/ files to Drive and sync Tracker + Reports sheets."""
     job = db.get_job(job_id)
     if not job:
         raise ValueError(f"Job {job_id} not found")
-    if job.get("status") not in ("ready_to_sync", "synced", "prefilled_awaiting_submit"):
+    if job.get("status") not in ("ready_to_sync", "synced", "prefilled_awaiting_submit", "applied"):
         raise ValueError(
             f"Job {job_id} status is '{job.get('status')}'. Must pass Recruiter Red-Team Gate (ready_to_sync) before sync."
         )
     staging_root = resolve_path(cfg.storage.staging_dir)
     cv_path = ensure_within_dir(resolve_path(str(job["cv_path"])), staging_root)
     cl_path = ensure_within_dir(resolve_path(str(job["cover_letter_path"])), staging_root)
+    audit_path = None
+    if job.get("audit_notes_path"):
+        candidate_audit = ensure_within_dir(resolve_path(str(job["audit_notes_path"])), staging_root)
+        if candidate_audit.exists():
+            audit_path = candidate_audit
+
     company_slug = sanitize_slug(str(job["company"]))
     date_folder = cv_path.parent.parent.name if cv_path.parent.parent else today_date_str()
+    drive_folder_rel = f"job_applications/{date_folder}/{company_slug}/"
 
     uploads = drive.upload_application_artifacts(
         company_folder_name=company_slug,
         cv_path=cv_path,
         cover_letter_path=cl_path,
+        audit_notes_path=audit_path,
         date_str=date_folder,
     )
-    tracker_res = drive.sync_tracker_row(job, f"job_applications/{date_folder}/{company_slug}/")
+    tracker_res = drive.sync_tracker_row(job, drive_folder_rel)
+    reports_res = (
+        drive.sync_reports_workbook(job, drive_folder_rel)
+        if cfg.google_drive.sync_reports_workbook
+        else None
+    )
 
+    next_status = "applied" if job.get("status") == "applied" else "synced"
     db.update_job_fields(
         job_id,
         drive_folder_url=uploads["folder_url"],
         drive_cv_url=uploads["cv_url"],
         drive_cl_url=uploads["cover_letter_url"],
         tracker_synced=1,
-        status="synced",
+        status=next_status,
     )
+    if cfg.google_drive.cleanup_local_after_sync and not drive.dry_run:
+        for fpath in (cv_path, cl_path, audit_path):
+            if fpath is not None and fpath.exists():
+                fpath.unlink(missing_ok=True)
+
     db.log_step_run("sync", "ok", f"Synced to {uploads['folder_url']}", job_id=job_id)
-    return {"job_id": job_id, "uploads": uploads, "tracker": tracker_res}
+    return {
+        "job_id": job_id,
+        "uploads": uploads,
+        "tracker": tracker_res,
+        "reports": reports_res,
+    }
 
 
 def run_prefill(
