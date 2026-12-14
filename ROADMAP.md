@@ -21,5 +21,9 @@
 - **Live OpenRouter / Provider Balance Polling:** Fetch remaining credit balance from provider billing APIs where supported.
 - **Semantic Archive Search (`SQLite FTS5` / `sqlite-vec`):** Index 200+ past applications and interview prep notes inside `data/state.db` if the archive grows large.
 - **Domain-Agnostic Multi-Role Refactor (PM / SM / Senior Architect / Marketing / Any Profession):**
-  - Replace hardcoded `SECTION_HEADINGS` and engineering keyword checks in `src/docx_engine.py` (`extract_master_cv_facts` & `choose_archetype`) with dynamic `.docx` heading discovery and YAML-configured `archetype_keywords`.
-  - Parameterize UI `"QA Reports"` labels from `config.google_drive.reports_sheet_title` (defaulting cleanly to generic `"Job Reports"`), and generalize `--dry-run` mock outputs and blank-title fallbacks in `src/llm_router.py`, `src/pipeline.py`, and `src/scrapers/`.
+  - **Config-Driven (`config/config.yaml`):**
+    - `candidate.archetype_keywords`: Map role archetypes to JD trigger keywords so [`choose_archetype`](src/docx_engine.py) works without hardcoded engineering branches.
+    - `candidate.default_role_title` / `target_roles[0]`: Drive blank-title fallbacks in `src/pipeline.py`, `src/docx_engine.py`, and scrapers from YAML.
+    - `google_drive.reports_sheet_title`: Surface the configured workbook name via `/api/dashboard` and `/api/config` so UI labels render dynamically (or generic `"Job Reports"`) instead of hardcoded `"QA Reports"`.
+  - **Auto-Detected (Zero Extra Config):** Dynamically parse `Heading 1`/`Heading 2` and uppercase section headings straight from whatever `Master_CV.docx` is uploaded in [`extract_master_cv_facts`](src/docx_engine.py), keeping `SECTION_HEADINGS` / optional `candidate.cv_section_headings` only as fallback.
+  - **Generic Defaults:** Generalize `--dry-run` `MockTransport` outputs in `src/llm_router.py` to derive sample text from `target_roles` or domain-neutral templates.
