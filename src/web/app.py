@@ -43,6 +43,7 @@ from src.pipeline import (
     run_daily_scan,
     run_discover,
     run_discover_batch,
+    run_fetch_drive_docs,
     run_fetch_job_details,
     run_generate,
     run_log_surfaced_to_reports,
@@ -383,6 +384,16 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/jobs/{job_id}/fetch-drive-docs")
+    def api_fetch_drive_docs(job_id: int) -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            return run_fetch_drive_docs(job_id=job_id, cfg=ctx.cfg, db=ctx.db, drive=ctx.drive)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/jobs/{job_id}/review")
     def api_review(job_id: int, req: ReviewRequest | None = None) -> dict[str, Any]:
         ctx = get_ctx()
@@ -394,6 +405,7 @@ def create_app(
                 router=ctx.router,
                 auto_revise=req.auto_revise if req else True,
                 drive=ctx.drive,
+                audit_only=req.audit_only if req else False,
             )
         except BudgetExceededError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc

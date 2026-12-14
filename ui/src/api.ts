@@ -107,8 +107,12 @@ export const api = {
     req<any>(`/api/jobs/${id}/decision`, { method: "POST", body: JSON.stringify({ action }) }),
   generate: (id: number, archetype?: string) =>
     req<any>(`/api/jobs/${id}/generate`, { method: "POST", body: JSON.stringify({ archetype }) }),
-  review: (id: number, auto_revise = true) =>
-    req<any>(`/api/jobs/${id}/review`, { method: "POST", body: JSON.stringify({ auto_revise }) }),
+  fetchDriveDocs: (id: number) => req<any>(`/api/jobs/${id}/fetch-drive-docs`, { method: "POST" }),
+  review: (id: number, auto_revise = true, audit_only = false) =>
+    req<any>(`/api/jobs/${id}/review`, {
+      method: "POST",
+      body: JSON.stringify({ auto_revise, audit_only }),
+    }),
   sync: (id: number) => req<any>(`/api/jobs/${id}/sync`, { method: "POST" }),
   pullFromDrive: () => req<any>("/api/sync/pull", { method: "POST" }),
   prefill: (id: number) => req<any>(`/api/jobs/${id}/prefill`, { method: "POST" }),

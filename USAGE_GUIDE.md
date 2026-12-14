@@ -86,11 +86,12 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
 ---
 
 ### Tab 3 — `Phase B2: Recruiter Red-Team Gate`
-1. Click **Re-Run Read-Only Red-Team Gate** (or run CLI):
+1. If a job's `.docx` CV and Cover Letter were previously uploaded to Google Drive (`job_applications/<YYYY-MM-DD>/<Company>/`), click **Fetch Docs from Drive** — or just run the gate directly and it will auto-download them into `staging/` first.
+2. Keep **Audit-Only (Preserve Drive/CV)** checked to review existing Drive/Gemini documents without overwriting them or triggering Loop 2 regeneration/sync, or uncheck it to run the full auto-revise & sync loop (CLI: `.venv/bin/python -m src.cli review --job-id 1 [--audit-only]`):
    ```bash
-   .venv/bin/python -m src.cli review --job-id 1
+   .venv/bin/python -m src.cli review --job-id 1 --audit-only
    ```
-2. **How the Loop & Auto-Sync Work:**
+3. **How the Loop & Auto-Sync Work:**
    - The strictly read-only `recruiter-redteam-review` audits the staged `.docx` files against the JD and Master CV.
    - **Score `>= 7.0`:** Passes immediately (`status: ready_to_sync`). When `auto_sync_on_pass: true` is set, it **automatically** triggers Phase C1 to upload CV `.docx`, Cover Letter `.docx`, and `Recruiter_Audit_Notes.md` to Google Drive and update both Google Sheets (`status: synced`).
    - **Loop 1 `< 7.0`:** Escalates a compact packet to `frontier-advisor`, writes `Recruiter_Audit_Notes.md`, and automatically hands back to `cv-coverletter-builder` for **Loop 2** revision (capped at `max_review_loops: 2`).

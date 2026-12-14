@@ -195,6 +195,7 @@ def generate(
 def review(
     job_id: Annotated[int, typer.Option("--job-id", help="SQLite job ID")],
     no_auto_revise: Annotated[bool, typer.Option("--no-auto-revise", help="Run single review pass without Loop 2 regeneration")] = False,
+    audit_only: Annotated[bool, typer.Option("--audit-only", help="Read-only audit only (auto-fetches Drive docs; never overwrites Drive/CVs)")] = False,
     dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
     config_path: Annotated[Path | None, typer.Option("--config")] = None,
 ) -> None:
@@ -207,6 +208,7 @@ def review(
         router=ctx.router,
         auto_revise=not no_auto_revise,
         drive=ctx.drive,
+        audit_only=audit_only,
     )
     console.print_json(json.dumps(result))
 

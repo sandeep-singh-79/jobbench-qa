@@ -223,3 +223,70 @@ def test_pull_from_drive_imports_tracker_and_reports(tmp_path: Path, monkeypatch
     assert body["imported"] == 0
     assert body["updated"] >= 2
     assert len(db.list_jobs(limit=10)) == 3
+
+
+def test_fetch_drive_docs_and_audit_only_review(tmp_path: Path, monkeypatch):
+    import shutil
+
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.app.dry_run = False
+    cfg.storage.staging_dir = str(tmp_path / "staging")
+    cfg.google_drive.drive_native = False
+    monkeypatch.setenv("GDRIVE_APPLICATIONS_FOLDER_ID", "root-apps-id")
+
+    sample_docx = REPO_ROOT / "examples" / "sample_master_cv.docx"
+    downloaded_calls: list[list[str]] = []
+
+    def fake_run_cli(self, cmd: list[str]) -> str:
+        if cmd[:3] == ["gdrive", "readonly", "ls"]:
+            parent = cmd[3]
+            if parent == "root-apps-id":
+                return json.dumps(
+                    [{"id": "date-14", "name": "2026-12-14", "mimeType": "application/vnd.google-apps.folder"}]
+                )
+            if parent == "date-14":
+                return json.dumps(
+                    [{"id": "natwest-dir", "name": "NatWest_Group", "mimeType": "application/vnd.google-apps.folder"}]
+                )
+            if parent == "natwest-dir":
+                return json.dumps(
+                    [
+                        {"id": "cv-file", "name": "Sandeep_AVP_NatWest.docx", "mimeType": "application/vnd.openxmlformats"},
+                        {"id": "cl-file", "name": "Sandeep_Cover_Letter_NatWest.docx", "mimeType": "application/vnd.openxmlformats"},
+                    ]
+                )
+        if cmd[:3] == ["gdrive", "readonly", "download"]:
+            downloaded_calls.append(cmd)
+            out_path = Path(cmd[cmd.index("--out") + 1])
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(sample_docx, out_path)
+            return "{}"
+        return "[]"
+
+    monkeypatch.setattr(GoogleDriveClient, "_run_cli", fake_run_cli)
+    db = StateDB(tmp_path / "audit_drive.db")
+    jid, _ = db.upsert_job(
+        {
+            "company": "NatWest Group (Req R-00287678)",
+            "title": "Quality Automation Specialist (AVP)",
+            "posted_date": "2026-12-14",
+            "discovery_date": "2026-12-14",
+            "status": "ready_to_sync",
+            "jd_text": "Playwright, Python, TypeScript, REST API testing, CI/CD.",
+        }
+    )
+
+    drive = GoogleDriveClient(cfg, dry_run=False)
+    router = LLMRouter(cfg, db=db, dry_run=True)
+    res = run_review(job_id=jid, cfg=cfg, db=db, router=router, auto_revise=False, drive=drive, audit_only=True)
+
+    assert res["fetched_from_drive"] is True
+    assert res["audit_only"] is True
+    assert res["auto_sync"] is None
+    assert len(downloaded_calls) == 2
+    updated = db.get_job(jid)
+    assert updated is not None
+    assert updated["status"] == "ready_to_sync"
+    assert updated["cv_path"].endswith("Sandeep_AVP_NatWest.docx")
+    assert updated["cover_letter_path"].endswith("Sandeep_Cover_Letter_NatWest.docx")
+    assert "drive.google.com/drive/folders/natwest-dir" in updated["drive_folder_url"]

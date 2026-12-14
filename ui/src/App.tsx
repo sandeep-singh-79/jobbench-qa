@@ -451,13 +451,26 @@ export default function App() {
             jobDetail={jobDetail}
             onSelectJobId={setSelectedJobId}
             busy={busy}
-            onReview={(id) =>
+            onFetchDriveDocs={(id) =>
               runAction(
                 async () => {
-                  const res = await api.review(id, true);
+                  const res = await api.fetchDriveDocs(id);
+                  return `Fetched ${(res.downloaded_files || []).join(", ")} from Google Drive into staging/.`;
+                },
+                `Fetched Drive documents for job #${id}.`,
+                "generate"
+              )
+            }
+            onReview={(id, auditOnly) =>
+              runAction(
+                async () => {
+                  const res = await api.review(id, !auditOnly, auditOnly);
                   if (res.auto_sync) {
                     setStage("sync", "done");
                   }
+                  return `Red-Team Gate (${res.passed ? "PASSED" : "NEEDS REVISION"} — ${res.final_score}/10)${
+                    res.fetched_from_drive ? " [auto-fetched from Drive]" : ""
+                  }.`;
                 },
                 `Recruiter Red-Team Gate completed for job #${id}.`,
                 "review"

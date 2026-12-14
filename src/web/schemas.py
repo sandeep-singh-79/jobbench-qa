@@ -43,6 +43,7 @@ class GenerateRequest(BaseModel):
 
 class ReviewRequest(BaseModel):
     auto_revise: bool = True
+    audit_only: bool = False
 
 
 class ConfigUpdateRequest(BaseModel):

@@ -918,6 +918,39 @@ def run_generate(
     )
 
 
+def run_fetch_drive_docs(
+    job_id: int,
+    cfg: AppConfig,
+    db: StateDB,
+    drive: GoogleDriveClient,
+) -> dict[str, Any]:
+    """Pull existing tailored CV & Cover Letter .docx from Drive job_applications/ into staging/."""
+    job = db.get_job(job_id)
+    if not job:
+        raise ValueError(f"Job {job_id} not found")
+    staging_root = resolve_path(cfg.storage.staging_dir)
+    fetched = drive.fetch_staged_artifacts_for_job(job, staging_root)
+    if not fetched or not fetched.get("cv_path") or not fetched.get("cover_letter_path"):
+        raise FileNotFoundError(
+            f"Could not find both CV & Cover Letter .docx in Google Drive job_applications/ for '{job.get('company')}'."
+        )
+    updates: dict[str, Any] = {
+        "cv_path": to_repo_relative(Path(str(fetched["cv_path"]))),
+        "cover_letter_path": to_repo_relative(Path(str(fetched["cover_letter_path"]))),
+        "drive_folder_url": str(fetched.get("drive_folder_url", "")),
+    }
+    if fetched.get("audit_notes_path"):
+        updates["audit_notes_path"] = to_repo_relative(Path(str(fetched["audit_notes_path"])))
+    db.update_job_fields(job_id, **updates)
+    db.log_step_run(
+        "fetch_drive_docs",
+        "ok",
+        f"Fetched {', '.join(fetched.get('downloaded_files', []))} from Drive into staging/",
+        job_id=job_id,
+    )
+    return {"job_id": job_id, **updates, "downloaded_files": fetched.get("downloaded_files", [])}
+
+
 def run_review(
     job_id: int,
     cfg: AppConfig,
@@ -925,16 +958,28 @@ def run_review(
     router: LLMRouter,
     auto_revise: bool = True,
     drive: GoogleDriveClient | None = None,
+    audit_only: bool = False,
 ) -> dict[str, Any]:
     """Phase B2: Strictly read-only Recruiter Red-Team Gate (<= max_review_loops, >= threshold)."""
     job = db.get_job(job_id)
     if not job:
         raise ValueError(f"Job {job_id} not found")
+    fetched_from_drive = False
+    if (not job.get("cv_path") or not job.get("cover_letter_path")) and drive is not None:
+        try:
+            run_fetch_drive_docs(job_id=job_id, cfg=cfg, db=db, drive=drive)
+            job = db.get_job(job_id) or job
+            fetched_from_drive = True
+        except (FileNotFoundError, RuntimeError, OSError):
+            pass
     if not job.get("cv_path") or not job.get("cover_letter_path"):
-        raise ValueError(f"Job {job_id} has no staged CV/Cover Letter. Run generate first.")
+        raise ValueError(
+            f"Job {job_id} has no staged CV/Cover Letter locally or in Google Drive. Run generate first."
+        )
 
+    effective_auto_revise = auto_revise and not audit_only
     threshold = cfg.review_gate.review_threshold
-    max_loops = cfg.review_gate.max_review_loops
+    max_loops = 1 if audit_only else cfg.review_gate.max_review_loops
     staging_root = resolve_path(cfg.storage.staging_dir)
     loops_executed: list[dict[str, Any]] = []
 
@@ -1034,10 +1079,17 @@ def run_review(
             advisor_notes=advisor_notes,
             audit_notes_md=audit_md,
         )
+        existing_status = str(job.get("status", "") or "")
+        if existing_status == "applied":
+            next_status = "applied"
+        elif audit_only and existing_status in ("ready_to_sync", "synced", "prefilled_awaiting_submit"):
+            next_status = existing_status
+        else:
+            next_status = "ready_to_sync" if passed else "review_failed"
         db.update_job_fields(
             job_id,
             audit_notes_path=to_repo_relative(notes_path),
-            status="ready_to_sync" if passed else "review_failed",
+            status=next_status,
         )
         loops_executed.append(
             {
@@ -1052,7 +1104,7 @@ def run_review(
 
         if passed:
             break
-        if auto_revise and loop_num < max_loops:
+        if effective_auto_revise and loop_num < max_loops:
             # Hand back to cv-coverletter-builder for Loop 2 revision
             master_cv = (
                 drive.fetch_master_cv()
@@ -1089,7 +1141,7 @@ def run_review(
         },
     )
     auto_sync_res = None
-    if final["passed"] and drive is not None and cfg.google_drive.auto_sync_on_pass:
+    if not audit_only and final["passed"] and drive is not None and cfg.google_drive.auto_sync_on_pass:
         try:
             auto_sync_res = run_sync(job_id=job_id, cfg=cfg, db=db, drive=drive)
         except (RuntimeError, OSError, ValueError) as exc:
@@ -1098,6 +1150,8 @@ def run_review(
 
     return {
         "job_id": job_id,
+        "fetched_from_drive": fetched_from_drive,
+        "audit_only": audit_only,
         "passed": final["passed"],
         "final_score": final["score"],
         "loops_count": len(loops_executed),

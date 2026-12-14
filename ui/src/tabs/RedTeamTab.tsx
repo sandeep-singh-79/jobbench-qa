@@ -1,5 +1,5 @@
-import React from "react";
-import { ShieldAlert, ShieldCheck } from "lucide-react";
+import React, { useState } from "react";
+import { CloudDownload, ShieldAlert, ShieldCheck } from "lucide-react";
 import { JobRecord, ReviewLoop } from "../api";
 import { JobAutocomplete } from "../components/JobAutocomplete";
 
@@ -8,7 +8,8 @@ interface Props {
   selectedJobId: number | null;
   jobDetail: any;
   onSelectJobId: (id: number) => void;
-  onReview: (id: number) => Promise<void>;
+  onFetchDriveDocs: (id: number) => Promise<void>;
+  onReview: (id: number, auditOnly: boolean) => Promise<void>;
   busy: boolean;
 }
 
@@ -17,9 +18,12 @@ export const RedTeamTab: React.FC<Props> = ({
   selectedJobId,
   jobDetail,
   onSelectJobId,
+  onFetchDriveDocs,
   onReview,
   busy,
 }) => {
+  const [auditOnly, setAuditOnly] = useState(true);
+  const currentJob: JobRecord | undefined = jobDetail?.job || jobs.find((j) => j.id === selectedJobId);
   const loops: ReviewLoop[] = jobDetail?.review_loops || [];
 
   return (
@@ -31,14 +35,51 @@ export const RedTeamTab: React.FC<Props> = ({
           onSelectJobId={onSelectJobId}
           placeholder="Search job by company, title, #ID, or status..."
         />
-        <button
-          onClick={() => selectedJobId && onReview(selectedJobId)}
-          disabled={busy || !selectedJobId}
-          className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
-        >
-          Re-Run Read-Only Red-Team Gate
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={auditOnly}
+              onChange={(e) => setAuditOnly(e.target.checked)}
+            />
+            <span>Audit-Only (Preserve Drive/CV)</span>
+          </label>
+          <button
+            type="button"
+            onClick={() => selectedJobId && onFetchDriveDocs(selectedJobId)}
+            disabled={busy || !selectedJobId}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-700/70 bg-sky-950/70 px-3 py-2 text-xs font-medium text-sky-200 hover:bg-sky-900/70 disabled:opacity-50"
+          >
+            <CloudDownload className="h-3.5 w-3.5" /> Fetch Docs from Drive
+          </button>
+          <button
+            onClick={() => selectedJobId && onReview(selectedJobId, auditOnly)}
+            disabled={busy || !selectedJobId}
+            className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+          >
+            {auditOnly ? "Run Audit-Only Red-Team Gate" : "Run Red-Team + Auto-Revise & Sync"}
+          </button>
+        </div>
       </div>
+
+      {currentJob && (
+        <div className="rounded-xl border border-slate-800 bg-slate-900/40 px-4 py-2.5 text-xs text-slate-300 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            Local Staged CV:{" "}
+            <span className="font-mono text-slate-200">{currentJob.cv_path || "None (will auto-fetch from Drive on audit)"}</span>
+          </div>
+          {currentJob.drive_folder_url && (
+            <a
+              href={currentJob.drive_folder_url}
+              target="_blank"
+              rel="noreferrer"
+              className="text-sky-400 underline"
+            >
+              Open Drive Folder
+            </a>
+          )}
+        </div>
+      )}
 
       {loops.length === 0 ? (
         <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-6 text-xs text-slate-400">

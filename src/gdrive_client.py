@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from src.config import AppConfig, load_env_dict, resolve_path
+from src.config import AppConfig, ensure_within_dir, load_env_dict, resolve_path
 from src.permissions import assert_permitted
-from src.state_db import today_date_str
+from src.state_db import _extract_date_iso, today_date_str
 
 
 def format_report_tab_name(date_str: str | None = None) -> str:
@@ -188,6 +190,152 @@ class GoogleDriveClient:
                 item["_tab"] = tab_title
                 collected.append(item)
         return collected
+
+    def _ls_folder(self, folder_id: str) -> list[dict[str, Any]]:
+        """List files/folders inside a Drive folder with one retry on rateLimitExceeded."""
+        cmd = ["gdrive", "readonly", "ls", folder_id, "--json"]
+        try:
+            out = self._run_cli(cmd)
+        except RuntimeError as exc:
+            if "rateLimitExceeded" in str(exc) or "RATE_LIMIT_EXCEEDED" in str(exc) or "403" in str(exc):
+                time.sleep(2.0)
+                out = self._run_cli(cmd)
+            else:
+                raise
+        items = json.loads(out)
+        return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+
+    @staticmethod
+    def _match_company_folder(company: str, folders: list[dict[str, Any]]) -> dict[str, Any] | None:
+        base = re.sub(r"\(.*?\)", "", company or "").strip()
+        stop_words = {"gmbh", "inc", "llc", "ltd", "corp", "limited", "pvt", "international", "services"}
+        tokens = [t for t in re.split(r"[^a-z0-9]+", base.lower()) if t and t not in stop_words]
+        compact_target = "".join(tokens) or re.sub(r"[^a-z0-9]+", "", base.lower())
+        if not compact_target:
+            return None
+
+        best: tuple[int, dict[str, Any]] | None = None
+        for f in folders:
+            fname = str(f.get("name", ""))
+            f_tokens = [t for t in re.split(r"[^a-z0-9]+", fname.lower()) if t and t not in stop_words]
+            compact_f = "".join(f_tokens) or re.sub(r"[^a-z0-9]+", "", fname.lower())
+            if not compact_f:
+                continue
+            score = 0
+            if compact_f == compact_target:
+                score = 100
+            elif compact_f in compact_target or compact_target in compact_f:
+                score = 80
+            elif tokens and f_tokens and tokens[0] == f_tokens[0]:
+                score = 60
+            if score > 0 and (best is None or score > best[0]):
+                best = (score, f)
+        return best[1] if best else None
+
+    def fetch_staged_artifacts_for_job(self, job: dict[str, Any], staging_root: Path) -> dict[str, Any] | None:
+        """Download existing CV/Cover Letter .docx from Drive job_applications/ into staging/ for auditing."""
+        assert_permitted("job-discovery-triage", "gdrive_read")
+        company = str(job.get("company", "") or "")
+        target_date = (
+            str(job.get("discovery_date") or "").strip()
+            or _extract_date_iso(str(job.get("posted_date", "") or ""))
+            or today_date_str()
+        )
+        folder_slug = re.sub(r"[^A-Za-z0-9]+", "_", re.sub(r"\(.*?\)", "", company).strip()).strip("_") or "Company"
+
+        if self.dry_run:
+            # In dry-run/tests, reuse existing staging docx files if present
+            local_dir = ensure_within_dir(staging_root / target_date / folder_slug, staging_root)
+            local_dir.mkdir(parents=True, exist_ok=True)
+            docx_files = sorted(local_dir.glob("*.docx"))
+            cv_f = next((p for p in docx_files if "cover" not in p.name.lower()), None)
+            cl_f = next((p for p in docx_files if "cover" in p.name.lower()), None)
+            if cv_f and cl_f:
+                return {
+                    "cv_path": str(cv_f),
+                    "cover_letter_path": str(cl_f),
+                    "audit_notes_path": str(local_dir / "Recruiter_Audit_Notes.md")
+                    if (local_dir / "Recruiter_Audit_Notes.md").exists()
+                    else "",
+                    "drive_folder_url": f"https://drive.google.com/drive/folders/dryrun-{target_date}-{folder_slug}",
+                    "downloaded_files": [cv_f.name, cl_f.name],
+                }
+            return None
+
+        root_id = self.resolve_file_id(
+            self.cfg.google_drive.applications_folder_id_env,
+            self.cfg.google_drive.applications_folder_title,
+        )
+        if not root_id:
+            return None
+
+        root_items = self._ls_folder(root_id)
+        folder_type = "application/vnd.google-apps.folder"
+        root_folders = [i for i in root_items if i.get("mimeType") == folder_type]
+
+        company_folder: dict[str, Any] | None = None
+        # Check target_date folder first, then fallback to other recent date folders or top-level company folders
+        date_folders = [f for f in root_folders if f.get("name") == target_date]
+        other_date_folders = sorted(
+            [f for f in root_folders if re.match(r"^\d{4}-\d{2}-\d{2}$", str(f.get("name", ""))) and f.get("name") != target_date],
+            key=lambda x: str(x.get("name", "")),
+            reverse=True,
+        )[:4]
+        for df in [*date_folders, *other_date_folders]:
+            sub_folders = [i for i in self._ls_folder(str(df["id"])) if i.get("mimeType") == folder_type]
+            matched = self._match_company_folder(company, sub_folders)
+            if matched is not None:
+                company_folder = matched
+                target_date = str(df.get("name", target_date))
+                break
+
+        if company_folder is None:
+            company_folder = self._match_company_folder(company, root_folders)
+
+        if company_folder is None:
+            return None
+
+        comp_id = str(company_folder["id"])
+        comp_folder_name = Path(str(company_folder.get("name", folder_slug))).name
+        dest_dir = ensure_within_dir(staging_root / target_date / comp_folder_name, staging_root)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        files = self._ls_folder(comp_id)
+        cv_local: Path | None = None
+        cl_local: Path | None = None
+        audit_local: Path | None = None
+        downloaded: list[str] = []
+
+        for item in files:
+            if item.get("mimeType") == folder_type:
+                continue
+            safe_name = Path(str(item.get("name", ""))).name
+            if not safe_name:
+                continue
+            lower = safe_name.lower()
+            if not (lower.endswith(".docx") or lower == "recruiter_audit_notes.md"):
+                continue
+            out_path = ensure_within_dir(dest_dir / safe_name, staging_root)
+            self._run_cli(["gdrive", "readonly", "download", str(item["id"]), "--out", str(out_path)])
+            downloaded.append(safe_name)
+            if lower.endswith(".docx"):
+                if "cover" in lower or "letter" in lower:
+                    cl_local = out_path
+                elif cv_local is None:
+                    cv_local = out_path
+            elif lower == "recruiter_audit_notes.md":
+                audit_local = out_path
+
+        if cv_local is None and cl_local is None:
+            return None
+
+        return {
+            "cv_path": str(cv_local) if cv_local else "",
+            "cover_letter_path": str(cl_local) if cl_local else "",
+            "audit_notes_path": str(audit_local) if audit_local else "",
+            "drive_folder_url": f"https://drive.google.com/drive/folders/{comp_id}",
+            "downloaded_files": downloaded,
+        }
 
     def ensure_folder(self, parent_id: str, name: str) -> str:
         assert_permitted("gdrive-tracker-sync", "gdrive_write")
