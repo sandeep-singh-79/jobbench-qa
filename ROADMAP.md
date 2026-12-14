@@ -20,3 +20,6 @@
 - **Web UI Per-Stage Model Dropdowns:** Allow changing `steps.<stage>.primary` directly in **Tab 5** without editing YAML.
 - **Live OpenRouter / Provider Balance Polling:** Fetch remaining credit balance from provider billing APIs where supported.
 - **Semantic Archive Search (`SQLite FTS5` / `sqlite-vec`):** Index 200+ past applications and interview prep notes inside `data/state.db` if the archive grows large.
+- **Domain-Agnostic Multi-Role Refactor (PM / SM / Senior Architect / Marketing / Any Profession):**
+  - Replace hardcoded `SECTION_HEADINGS` and engineering keyword checks in `src/docx_engine.py` (`extract_master_cv_facts` & `choose_archetype`) with dynamic `.docx` heading discovery and YAML-configured `archetype_keywords`.
+  - Parameterize UI `"QA Reports"` labels from `config.google_drive.reports_sheet_title` (defaulting cleanly to generic `"Job Reports"`), and generalize `--dry-run` mock outputs and blank-title fallbacks in `src/llm_router.py`, `src/pipeline.py`, and `src/scrapers/`.
