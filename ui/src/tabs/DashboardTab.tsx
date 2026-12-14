@@ -302,13 +302,23 @@ export const DashboardTab: React.FC<Props> = ({
                     <span className="text-emerald-400">{item.fit_score}/10</span>
                   </div>
                   <div className="text-slate-400">{item.title}</div>
-                  <div className="mt-2 flex items-center gap-2">
+                  <div className="mt-2 flex flex-wrap items-center gap-3">
                     <button
                       onClick={() => onNavigateTab(4, item.id)}
                       className="inline-flex items-center gap-1 text-indigo-400 hover:underline"
                     >
                       Open Sync & Prefill <ArrowUpRight className="h-3 w-3" />
                     </button>
+                    {item.url && /^https?:\/\//i.test(String(item.url).trim()) && (
+                      <a
+                        href={String(item.url).trim()}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-sky-400 hover:underline"
+                      >
+                        Open Portal <ArrowUpRight className="h-3 w-3" />
+                      </a>
+                    )}
                   </div>
                 </div>
               ))

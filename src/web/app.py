@@ -40,6 +40,7 @@ from src.pipeline import (
     RuntimeContext,
     build_runtime,
     run_discover,
+    run_fetch_job_details,
     run_generate,
     run_prefill,
     run_pull,
@@ -269,6 +270,21 @@ def create_app(
             raise HTTPException(status_code=429, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/jobs/{job_id}/fetch-jd")
+    def api_fetch_job_jd(job_id: int) -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            return run_fetch_job_details(
+                job_id=job_id,
+                cfg=ctx.cfg,
+                db=ctx.db,
+                dry_run=ctx.cfg.app.dry_run,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PermissionDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @app.post("/api/jobs/{job_id}/decision")
     def api_decision(job_id: int, req: DecisionRequest) -> dict[str, Any]:

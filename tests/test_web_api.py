@@ -190,3 +190,35 @@ def test_provider_api_keys_vault_crud(tmp_path: Path, monkeypatch):
     assert del_res.status_code == 200
     assert "GSHEET_TRACKER_ID=keep-me" in env_file.read_text(encoding="utf-8")
     assert "ANTHROPIC_API_KEY" not in env_file.read_text(encoding="utf-8")
+
+
+def test_fetch_live_jd_endpoint_updates_job_details(tmp_path: Path):
+    cfg_copy = tmp_path / "config.yaml"
+    shutil.copy(EXAMPLE_CONFIG_PATH, cfg_copy)
+    app = create_app(
+        config_path=cfg_copy,
+        dry_run=True,
+        db_path_override=tmp_path / "fetch_jd.db",
+    )
+    client = TestClient(app)
+
+    disc = client.post(
+        "/api/jobs/discover",
+        json={
+            "company": "PortalFetchCorp",
+            "title": "Test Architect",
+            "portal": "linkedin",
+            "url": "https://www.linkedin.com/jobs/view/123456",
+            "jd_text": "Short initial summary",
+        },
+    )
+    assert disc.status_code == 200
+    jid = disc.json()["job_id"]
+
+    fetch_res = client.post(f"/api/jobs/{jid}/fetch-jd")
+    assert fetch_res.status_code == 200
+    body = fetch_res.json()
+    assert body["job_id"] == jid
+    assert body["jd_length"] > len("Short initial summary")
+    detail = client.get(f"/api/jobs/{jid}").json()
+    assert len(detail["job"]["jd_text"]) == body["jd_length"]

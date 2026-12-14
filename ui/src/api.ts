@@ -84,6 +84,7 @@ export const api = {
   getJobDetail: (id: number) => req<any>(`/api/jobs/${id}`),
   discover: (payload: Record<string, unknown>) =>
     req<any>("/api/jobs/discover", { method: "POST", body: JSON.stringify(payload) }),
+  fetchJobJd: (id: number) => req<any>(`/api/jobs/${id}/fetch-jd`, { method: "POST" }),
   runFull: (payload: Record<string, unknown>) =>
     req<any>("/api/pipeline/run-full", { method: "POST", body: JSON.stringify(payload) }),
   decision: (id: number, action: "approve" | "hold" | "discard" | "mark_applied") =>

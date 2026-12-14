@@ -63,6 +63,8 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
      .venv/bin/python -m src.cli discover --jd-file examples/sample_jd.md --company "Acme" --title "Test Architect"
      ```
 2. **Review the Scorecard & Guardrails:**
+   - Filter discovered jobs by status or search keyword (`Title`, `Company`, `Stack`).
+   - Click any **Job Title** (or **View Details / JD**) to expand its full stored job description, `Location`, `Salary`, `Posted Date`, `Fit Breakdown`, **Open Portal Posting** link, or click **Fetch Live JD** (`POST /api/jobs/{id}/fetch-jd`) to pull the latest live description from the portal URL.
    - Checks O(1) SQLite deduplication and `Job Application Tracker - 2026`.
    - Scores `/10` with Location Hierarchy weighting (`Remote > Gurugram > Delhi > Noida`).
    - Flags **ATS Multi-Requisition Collisions** (Workday, Oracle Recruiting Cloud, Greenhouse) and escalates borderline (`6.0–7.5 / 10`) or multi-req roles to `frontier-advisor`.

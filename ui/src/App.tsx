@@ -357,6 +357,16 @@ export default function App() {
                 action === "approve" ? "approve" : undefined
               )
             }
+            onFetchJd={(id) =>
+              runAction(
+                async () => {
+                  const res = await api.fetchJobJd(id);
+                  return `Fetched live job description (${res.jd_length ?? 0} chars) via ${res.driver_used}.`;
+                },
+                `Fetched live job description for job #${id}.`,
+                "discover"
+              )
+            }
             onSelectJob={(id, tab) => {
               setSelectedJobId(id);
               setActiveTab(tab);

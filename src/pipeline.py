@@ -94,6 +94,69 @@ def _apply_location_adjustment(score: float, work_mode: str, jd_text: str, cfg: 
     return round(adjusted, 2), notes
 
 
+def _scrape_url_with_fallback(
+    cfg: AppConfig,
+    url: str,
+    portal: str,
+    company: str = "",
+    title: str = "",
+    dry_run: bool = False,
+) -> ScrapedJob:
+    p_cfg = cfg.portals.get(portal)
+    driver = p_cfg.driver if p_cfg else "bs4"
+    if driver == "ego-lite":
+        return EgoLiteScraper(cfg, dry_run=dry_run).scrape_job(url=url, portal=portal)
+    try:
+        return Bs4Scraper().scrape_job(
+            url_or_path=url,
+            portal=portal,
+            fallback_company=company,
+            fallback_title=title,
+        )
+    except (httpx.HTTPError, RuntimeError):
+        return EgoLiteScraper(cfg, dry_run=dry_run).scrape_job(url=url, portal=portal)
+
+
+def run_fetch_job_details(
+    job_id: int,
+    cfg: AppConfig,
+    db: StateDB,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Fetch full live JD text from a stored job's portal URL into SQLite without duplicating."""
+    assert_permitted("portal-scraper", "scrape_read")
+    job = db.get_job(job_id)
+    if not job:
+        raise ValueError(f"Job {job_id} not found")
+    target_url = str(job.get("url", "") or "").strip()
+    if not target_url.startswith(("http://", "https://")):
+        raise ValueError("Job has no valid http/https portal URL to fetch.")
+    scraped = _scrape_url_with_fallback(
+        cfg=cfg,
+        url=target_url,
+        portal=str(job.get("portal", "direct_ats")),
+        company=str(job.get("company", "")),
+        title=str(job.get("title", "")),
+        dry_run=dry_run,
+    )
+    clean_jd = sanitize_untrusted_text(scraped.jd_text)
+    updated_fields: dict[str, Any] = {
+        "jd_text": clean_jd,
+        "verification_status": scraped.verification_status,
+    }
+    if scraped.location and scraped.location != "Unspecified" and not job.get("location"):
+        updated_fields["location"] = scraped.location
+    db.update_job_fields(job_id, **updated_fields)
+    db.log_step_run("fetch_jd", "ok", f"Fetched live JD ({len(clean_jd)} chars) via {scraped.driver_used}", job_id=job_id)
+    return {
+        "job_id": job_id,
+        "driver_used": scraped.driver_used,
+        "verification_status": scraped.verification_status,
+        "jd_length": len(clean_jd),
+        "jd_text": clean_jd,
+    }
+
+
 def run_discover(
     cfg: AppConfig,
     db: StateDB,
@@ -115,20 +178,14 @@ def run_discover(
 
     if url and not jd_text:
         p_name = portal or "direct_ats"
-        p_cfg = cfg.portals.get(p_name)
-        driver = p_cfg.driver if p_cfg else "bs4"
-        if driver == "ego-lite":
-            scraped = EgoLiteScraper(cfg, dry_run=router.dry_run).scrape_job(url=url, portal=p_name)
-        else:
-            try:
-                scraped = Bs4Scraper().scrape_job(
-                    url_or_path=url,
-                    portal=p_name,
-                    fallback_company=company or "",
-                    fallback_title=title or "",
-                )
-            except (httpx.HTTPError, RuntimeError):
-                scraped = EgoLiteScraper(cfg, dry_run=router.dry_run).scrape_job(url=url, portal=p_name)
+        scraped = _scrape_url_with_fallback(
+            cfg=cfg,
+            url=url,
+            portal=p_name,
+            company=company or "",
+            title=title or "",
+            dry_run=router.dry_run,
+        )
     elif jd_text:
         clean_jd = sanitize_untrusted_text(jd_text)
         loc = location or "Remote"
