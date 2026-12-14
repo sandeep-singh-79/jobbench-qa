@@ -56,7 +56,7 @@ Enforced at three layers: Hermes `toolsets`, `SKILL.md` `allowed-tools`, and Pyt
 
 ## Installation & Quickstart (`--dry-run` Out of the Box)
 
-> For full step-by-step daily usage across the Web UI, CLI, and Hermes Desktop, see [USAGE_GUIDE.md](USAGE_GUIDE.md). For migrating to another macOS user account, see [MOVE_TO_ANOTHER_USER.md](MOVE_TO_ANOTHER_USER.md).
+> For full step-by-step daily usage across the Web UI, CLI, and Hermes Desktop, see [USAGE_GUIDE.md](USAGE_GUIDE.md). For planned enhancements (including Token & Budget Management), see [ROADMAP.md](ROADMAP.md). For migrating to another macOS user account, see [MOVE_TO_ANOTHER_USER.md](MOVE_TO_ANOTHER_USER.md).
 
 ```bash
 python3.12 -m venv .venv
