@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import csv
-import io
-import json
 from pathlib import Path
 from typing import Any, Literal
 
@@ -47,7 +44,7 @@ from src.pipeline import (
 )
 from src.scrapers.base import validate_scrape_target
 from src.scrapers.ego_lite import EgoLiteScraper
-from src.telemetry_logger import get_subtask_logger
+from src.telemetry_logger import get_subtask_logger, serialize_records
 from src.web.schemas import (
     ConfigUpdateRequest,
     DecisionRequest,
@@ -167,6 +164,8 @@ def create_app(
             job_id=job_id,
             step=step or None,
             event=event or None,
+            date_from=date_from or None,
+            date_to=date_to or None,
             limit=safe_limit,
         )
         return {
@@ -204,33 +203,12 @@ def create_app(
             )
             filename_base = "token_telemetry"
 
-        if format == "jsonl":
-            body = "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + ("\n" if records else "")
-            return Response(
-                content=body,
-                media_type="application/x-ndjson",
-                headers={"Content-Disposition": f'attachment; filename="{filename_base}.jsonl"'},
-            )
-
-        buf = io.StringIO()
-        if records:
-            flat_records: list[dict[str, Any]] = []
-            for r in records:
-                flat = dict(r)
-                if isinstance(flat.get("details"), dict):
-                    flat["details"] = json.dumps(flat["details"], ensure_ascii=False)
-                for k, v in flat.items():
-                    if isinstance(v, str) and v.startswith(("=", "+", "-", "@", "\t", "\r")):
-                        flat[k] = "'" + v
-                flat_records.append(flat)
-            fieldnames = list(flat_records[0].keys())
-            writer = csv.DictWriter(buf, fieldnames=fieldnames)
-            writer.writeheader()
-            writer.writerows(flat_records)
+        content = serialize_records(records, format)
+        media_type = "application/x-ndjson" if format == "jsonl" else "text/csv"
         return Response(
-            content=buf.getvalue(),
-            media_type="text/csv",
-            headers={"Content-Disposition": f'attachment; filename="{filename_base}.csv"'},
+            content=content,
+            media_type=media_type,
+            headers={"Content-Disposition": f'attachment; filename="{filename_base}.{format}"'},
         )
 
     @app.get("/api/jobs/{job_id}")
@@ -356,26 +334,31 @@ def create_app(
     @app.post("/api/pipeline/run-full")
     def api_run_full(req: DiscoverRequest) -> dict[str, Any]:
         ctx = get_ctx()
-        disc = run_discover(
-            cfg=ctx.cfg,
-            db=ctx.db,
-            router=ctx.router,
-            drive=ctx.drive,
-            portal=req.portal,
-            url=req.url,
-            jd_text=req.jd_text,
-            title=req.title,
-            company=req.company,
-            location=req.location,
-        )
-        jid = int(disc["job_id"])
-        ctx.db.update_job_fields(jid, status="approved")
-        gen = run_generate(job_id=jid, cfg=ctx.cfg, db=ctx.db, router=ctx.router, drive=ctx.drive)
-        rev = run_review(job_id=jid, cfg=ctx.cfg, db=ctx.db, router=ctx.router, auto_revise=True, drive=ctx.drive)
-        sync_res = rev.get("auto_sync")
-        if rev["passed"] and sync_res is None:
-            sync_res = run_sync(job_id=jid, cfg=ctx.cfg, db=ctx.db, drive=ctx.drive)
-        return {"discover": disc, "generate": gen, "review": rev, "sync": sync_res}
+        try:
+            disc = run_discover(
+                cfg=ctx.cfg,
+                db=ctx.db,
+                router=ctx.router,
+                drive=ctx.drive,
+                portal=req.portal,
+                url=req.url,
+                jd_text=req.jd_text,
+                title=req.title,
+                company=req.company,
+                location=req.location,
+            )
+            jid = int(disc["job_id"])
+            ctx.db.update_job_fields(jid, status="approved")
+            gen = run_generate(job_id=jid, cfg=ctx.cfg, db=ctx.db, router=ctx.router, drive=ctx.drive)
+            rev = run_review(job_id=jid, cfg=ctx.cfg, db=ctx.db, router=ctx.router, auto_revise=True, drive=ctx.drive)
+            sync_res = rev.get("auto_sync")
+            if rev["passed"] and sync_res is None:
+                sync_res = run_sync(job_id=jid, cfg=ctx.cfg, db=ctx.db, drive=ctx.drive)
+            return {"discover": disc, "generate": gen, "review": rev, "sync": sync_res}
+        except BudgetExceededError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/config")
     def api_get_config() -> dict[str, Any]:

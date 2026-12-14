@@ -30,7 +30,7 @@ from src.pipeline import (
 )
 from src.scrapers.base import validate_scrape_target
 from src.scrapers.ego_lite import EgoLiteScraper
-from src.telemetry_logger import get_subtask_logger
+from src.telemetry_logger import get_subtask_logger, serialize_records
 
 app = typer.Typer(help="Agentic Job Search & Application Operations CLI")
 console = Console()
@@ -224,8 +224,6 @@ def telemetry(
     config_path: Annotated[Path | None, typer.Option("--config")] = None,
 ) -> None:
     """Inspect budget spend, token telemetry, and high-value JSONL sub-task logs."""
-    import csv
-
     ctx = build_runtime(config_path, dry_run=False)
     budget = ctx.db.get_budget_status(ctx.cfg.budget)
     rows = ctx.db.query_telemetry(job_id=job_id, step=step, provider=provider, limit=limit)
@@ -277,14 +275,8 @@ def telemetry(
 
     if export is not None:
         export.parent.mkdir(parents=True, exist_ok=True)
-        if export.suffix.lower() == ".jsonl":
-            export.write_text("\n".join(json.dumps(r) for r in rows) + ("\n" if rows else ""), encoding="utf-8")
-        else:
-            with open(export, "w", newline="", encoding="utf-8") as fh:
-                if rows:
-                    writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
-                    writer.writeheader()
-                    writer.writerows(rows)
+        fmt = "jsonl" if export.suffix.lower() == ".jsonl" else "csv"
+        export.write_text(serialize_records(rows, fmt), encoding="utf-8")
         console.print(f"[green]Exported {len(rows)} telemetry rows to {export}[/green]")
 
 

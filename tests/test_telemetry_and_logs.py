@@ -25,7 +25,13 @@ def test_subtask_logger_scrubs_secrets_and_rotates(tmp_path: Path):
         "scrape_sanitize",
         step="discover",
         job_id=1,
-        details={"portal": "linkedin", "password": "secret-password", "api_key": "sk-123"},
+        details={
+            "portal": "linkedin",
+            "password": "secret-password",
+            "api_key": "sk-123",
+            "access_token": "tok-xyz",
+            "today_tokens": 555,
+        },
     )
     logger.log(
         "llm_call",
@@ -43,7 +49,8 @@ def test_subtask_logger_scrubs_secrets_and_rotates(tmp_path: Path):
     all_text = log_path.read_text(encoding="utf-8") + Path(f"{log_path}.1").read_text(encoding="utf-8")
     assert "secret-password" not in all_text
     assert "sk-123" not in all_text
-    assert "[REDACTED]" in all_text or "docx_lint" in all_text
+    assert "tok-xyz" not in all_text
+    assert '"today_tokens": 555' in all_text or "docx_lint" in all_text
 
     filtered = logger.read_events(step="generate", event="docx_lint", limit=10)
     assert len(filtered) >= 1
@@ -122,3 +129,11 @@ def test_telemetry_and_budget_endpoints_and_export(tmp_path: Path, monkeypatch):
     )
     csv_safe = client.get("/api/telemetry/export?format=csv&source=telemetry").text
     assert "'=IMPORTXML" in csv_safe
+
+    # Confirm /api/pipeline/run-full returns 429 on BudgetExceededError
+    client.put("/api/config/thresholds", json={"daily_usd_cap": 0.0, "hard_stop_at_cap": True})
+    capped = client.post(
+        "/api/pipeline/run-full",
+        json={"company": "BlockedCo", "title": "Architect", "jd_text": "Playwright"},
+    )
+    assert capped.status_code == 429

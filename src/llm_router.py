@@ -436,6 +436,20 @@ class LLMRouter:
                         error_reason=reason[:240],
                         job_id=job_id,
                     )
+                self.logger.log(
+                    "llm_call",
+                    step=step,
+                    status="error",
+                    job_id=job_id,
+                    details={
+                        "tier": tier,
+                        "provider": prov_name,
+                        "model": model_id,
+                        "fallback_used": idx > 0,
+                        "latency_ms": latency,
+                        "error_reason": reason[:200],
+                    },
+                )
                 continue
 
         raise AllProvidersFailedError("All configured providers failed: " + " | ".join(errors))

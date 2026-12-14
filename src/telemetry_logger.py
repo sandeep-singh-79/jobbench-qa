@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 from datetime import UTC, datetime
@@ -11,7 +13,7 @@ from typing import Any
 from src.config import REPO_ROOT, resolve_path
 
 DEFAULT_LOG_PATH = REPO_ROOT / "data" / "logs" / "events.jsonl"
-SENSITIVE_KEY_TOKENS = ("password", "secret", "api_key", "token", "auth", "credential")
+SENSITIVE_KEY_TOKENS = ("password", "secret", "api_key", "auth", "credential", "bearer")
 
 HIGH_VALUE_EVENTS = frozenset(
     {
@@ -26,13 +28,20 @@ HIGH_VALUE_EVENTS = frozenset(
 )
 
 
+def _is_sensitive_key(key: str) -> bool:
+    ks = key.lower().strip()
+    if any(tok in ks for tok in SENSITIVE_KEY_TOKENS):
+        return True
+    # Catch 'token', 'access_token', 'refresh_token', etc., without redacting 'input_tokens'/'today_tokens'
+    return ks == "token" or ks.endswith("_token") or ks.startswith("token_")
+
+
 def _scrub_payload(obj: Any) -> Any:
     """Recursively redact any accidentally passed sensitive keys before logging."""
     if isinstance(obj, dict):
         cleaned: dict[str, Any] = {}
         for k, v in obj.items():
-            ks = str(k).lower()
-            if any(tok in ks for tok in SENSITIVE_KEY_TOKENS) and ks not in ("input_tokens", "output_tokens", "max_tokens", "max_tokens_per_job"):
+            if _is_sensitive_key(str(k)):
                 cleaned[k] = "[REDACTED]"
             else:
                 cleaned[k] = _scrub_payload(v)
@@ -40,6 +49,27 @@ def _scrub_payload(obj: Any) -> Any:
     if isinstance(obj, list):
         return [_scrub_payload(x) for x in obj]
     return obj
+
+
+def serialize_records(records: list[dict[str, Any]], fmt: str) -> str:
+    """Shared JSONL and formula-safe CSV serializer for CLI and FastAPI export."""
+    if fmt == "jsonl":
+        return "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + ("\n" if records else "")
+    buf = io.StringIO()
+    if records:
+        flat_records: list[dict[str, Any]] = []
+        for r in records:
+            flat = dict(r)
+            if isinstance(flat.get("details"), dict):
+                flat["details"] = json.dumps(flat["details"], ensure_ascii=False)
+            for k, v in flat.items():
+                if isinstance(v, str) and v.startswith(("=", "+", "-", "@", "\t", "\r")):
+                    flat[k] = "'" + v
+            flat_records.append(flat)
+        writer = csv.DictWriter(buf, fieldnames=list(flat_records[0].keys()))
+        writer.writeheader()
+        writer.writerows(flat_records)
+    return buf.getvalue()
 
 
 class SubtaskLogger:
@@ -105,6 +135,8 @@ class SubtaskLogger:
         job_id: int | None = None,
         step: str | None = None,
         event: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         if not self.log_path.exists():
@@ -123,6 +155,11 @@ class SubtaskLogger:
             if step and rec.get("step") != step:
                 continue
             if event and rec.get("event") != event:
+                continue
+            ts_date = str(rec.get("ts", ""))[:10]
+            if date_from and ts_date < date_from:
+                continue
+            if date_to and ts_date > date_to:
                 continue
             matched.append(rec)
             if len(matched) >= limit:
