@@ -1,0 +1,286 @@
+# Job Operations System Configuration Template
+# Copy to config/config.yaml (gitignored) and populate secrets/IDs in .env
+
+app:
+  name: "Agentic Job Ops"
+  dry_run: false
+  timezone: "Asia/Kolkata"
+  candidate_slug: "Candidate_Name"       # Used for output filenames: <slug>_<Role>_<Company>.docx
+
+web_ui:
+  host: "127.0.0.1"
+  port: 8420
+
+storage:
+  db_path: "data/state.db"
+  staging_dir: "staging"
+  credentials_file: "config/credentials.local.yaml"   # Optional gitignored local-only creds (or use .env)
+  memory_file: "MEMORY.md"
+  user_file: "USER.md"
+
+# ---------------------------------------------------------------------------
+# 1. Named Provider Profiles (keys always read from env; never inline secrets)
+# ---------------------------------------------------------------------------
+providers:
+  9router:
+    label: "9Router Local Gateway"
+    transport: "openai_compatible"
+    base_url: "http://localhost:20128/v1"
+    key_env: "NINE_ROUTER_API_KEY"
+    allow_empty_key: true
+    timeout_seconds: 60
+    models:
+      - "ag/claude-sonnet-4-6"
+      - "ag/claude-opus-4-6-thinking"
+      - "ag/gemini-3.8-flash"
+      - "ag/gemini-3.1-pro-high"
+      - "ag/gpt-oss-120b-medium"
+
+  anthropic:
+    label: "Anthropic Direct"
+    transport: "anthropic"
+    base_url: "https://api.anthropic.com/v1"
+    key_env: "ANTHROPIC_API_KEY"
+    allow_empty_key: false
+    timeout_seconds: 60
+    models:
+      - "claude-sonnet-4-6"
+      - "claude-opus-4-6"
+
+  gemini:
+    label: "Google Gemini"
+    transport: "gemini"
+    base_url: "https://generativelanguage.googleapis.com/v1beta/openai"
+    key_env: "GEMINI_API_KEY"
+    allow_empty_key: false
+    timeout_seconds: 60
+    models:
+      - "gemini-2.5-flash"
+      - "gemini-2.5-pro"
+
+  openai:
+    label: "OpenAI"
+    transport: "openai"
+    base_url: "https://api.openai.com/v1"
+    key_env: "OPENAI_API_KEY"
+    allow_empty_key: false
+    timeout_seconds: 60
+    models:
+      - "gpt-4.1-mini"
+      - "o3"
+
+  openrouter:
+    label: "OpenRouter"
+    transport: "openai_compatible"
+    base_url: "https://openrouter.ai/api/v1"
+    key_env: "OPENROUTER_API_KEY"
+    allow_empty_key: false
+    timeout_seconds: 60
+    models:
+      - "anthropic/claude-sonnet-4-6"
+      - "anthropic/claude-opus-4-6"
+
+  mock:
+    label: "Deterministic Dry-Run Mock"
+    transport: "mock"
+    key_env: ""
+    allow_empty_key: true
+    timeout_seconds: 5
+    models:
+      - "mock-worker"
+      - "mock-advisor"
+
+# ---------------------------------------------------------------------------
+# 2. Tier Routing & Ordered Fallback Chains (failover on 429/5xx/401/timeout)
+# ---------------------------------------------------------------------------
+tiers:
+  worker:
+    primary: "9router/ag/claude-sonnet-4-6"
+    fallback_chain:
+      - "anthropic/claude-sonnet-4-6"
+      - "gemini/gemini-2.5-flash"
+      - "openai/gpt-4.1-mini"
+      - "openrouter/anthropic/claude-sonnet-4-6"
+    max_tokens: 4096
+    temperature: 0.2
+
+  advisor:
+    primary: "9router/ag/claude-opus-4-6-thinking"
+    fallback_chain:
+      - "anthropic/claude-opus-4-6"
+      - "gemini/gemini-2.5-pro"
+      - "openai/o3"
+      - "openrouter/anthropic/claude-opus-4-6"
+    max_tokens: 4096
+    temperature: 0.1
+
+# Optional per-stage overrides (leave primary null to inherit tier defaults)
+steps:
+  discover:
+    tier: "worker"
+    primary: null
+    fallback_chain: []
+    max_tokens: 3000
+  generate:
+    tier: "worker"
+    primary: null
+    fallback_chain: []
+    max_tokens: 4096
+  review:
+    tier: "worker"
+    primary: null
+    fallback_chain: []
+    max_tokens: 2500
+  escalate:
+    tier: "advisor"
+    primary: null
+    fallback_chain: []
+    max_tokens: 3000
+  sync:
+    tier: "worker"
+    primary: null
+    fallback_chain: []
+    max_tokens: 1500
+  prefill:
+    tier: "worker"
+    primary: null
+    fallback_chain: []
+    max_tokens: 1500
+
+# ---------------------------------------------------------------------------
+# 3. Escalation & Recruiter Red-Team Gate
+# ---------------------------------------------------------------------------
+escalation:
+  ats_multi_req_collision: true
+  borderline_fit_min: 6.0
+  borderline_fit_max: 7.5
+  review_score_below: 7.0
+
+review_gate:
+  review_threshold: 7.0
+  max_review_loops: 2
+  banned_phrases:
+    - "results-driven"
+    - "dynamic"
+    - "passionate about"
+    - "tapestry"
+    - "testament to"
+    - "synergy"
+    - "delve"
+
+# ---------------------------------------------------------------------------
+# 4. Candidate Baseline & Location Hierarchy (Sanitized Placeholders)
+# ---------------------------------------------------------------------------
+candidate:
+  master_cv_local_fallback: "examples/sample_master_cv.docx"
+  target_roles:
+    - "Test Architect"
+    - "Principal SDET"
+    - "Staff Quality Engineer"
+    - "QA Manager / Delivery Lead"
+    - "AI & Quality Intelligence Architect"
+  archetypes:
+    - "Test Architect / QA Modernization"
+    - "QA Delivery Lead / Manager"
+    - "AI & Quality Intelligence Architect"
+    - "Senior / Principal SDET"
+    - "Mobile/API QA Lead"
+  min_years_experience: 8
+  availability_note: "Available from configured notice end date"
+  location_hierarchy:
+    - mode: "Remote"
+      keywords: ["remote", "work from home", "wfh"]
+      priority_rank: 1
+      weight_bonus: 1.5
+    - mode: "Gurugram"
+      keywords: ["gurugram", "gurgaon"]
+      priority_rank: 2
+      weight_bonus: 1.0
+    - mode: "Delhi"
+      keywords: ["delhi", "new delhi"]
+      priority_rank: 3
+      weight_bonus: 0.5
+    - mode: "Noida"
+      keywords: ["noida", "greater noida"]
+      priority_rank: 4
+      weight_bonus: 0.25
+  downrank_5day_onsite: true
+
+# ---------------------------------------------------------------------------
+# 5. Hybrid Portals & ATS Guardrails
+# ---------------------------------------------------------------------------
+portals:
+  linkedin:
+    enabled: true
+    driver: "ego-lite"
+    fallback_driver: "bs4"
+    auth_mode: "browser_session_or_local_env"
+    credentials_env_prefix: "LINKEDIN"
+    ego_space: "job-ops-linkedin"
+    search_urls:
+      - "https://www.linkedin.com/jobs/search/?keywords=Test%20Architect"
+    rate_limit_rpm: 10
+  naukri:
+    enabled: true
+    driver: "ego-lite"
+    fallback_driver: "bs4"
+    auth_mode: "browser_session_or_local_env"
+    credentials_env_prefix: "NAUKRI"
+    ego_space: "job-ops-naukri"
+    search_urls:
+      - "https://www.naukri.com/qa-architect-jobs-in-gurugram"
+    rate_limit_rpm: 12
+  hirist:
+    enabled: true
+    driver: "bs4"
+    fallback_driver: "ego-lite"
+    auth_mode: "public"
+    search_urls:
+      - "https://www.hirist.tech/k/test-architect-jobs"
+    rate_limit_rpm: 15
+  foundit:
+    enabled: true
+    driver: "bs4"
+    fallback_driver: "ego-lite"
+    auth_mode: "public"
+    search_urls: []
+    rate_limit_rpm: 15
+  indeed:
+    enabled: true
+    driver: "ego-lite"
+    fallback_driver: "bs4"
+    auth_mode: "browser_session"
+    ego_space: "job-ops-indeed"
+    search_urls: []
+    rate_limit_rpm: 10
+  direct_ats:
+    enabled: true
+    driver: "bs4"
+    fallback_driver: "ego-lite"
+    auth_mode: "public"
+    multi_req_ats_platforms:
+      - "oracle_recruiting_cloud"
+      - "workday"
+      - "greenhouse"
+    allow_submit: false
+
+# ---------------------------------------------------------------------------
+# 6. Google Drive & Sheets Integration (IDs via .env + Exact-Title Fallback)
+# ---------------------------------------------------------------------------
+google_drive:
+  master_prompt_title: "Daily_Job_Application_Master_Prompt.md"
+  master_prompt_id_env: "GDRIVE_MASTER_PROMPT_ID"
+  master_cv_title: "Master_CV_Template.docx"
+  master_cv_id_env: "GDRIVE_MASTER_CV_ID"
+  applications_folder_title: "job_applications"
+  applications_folder_id_env: "GDRIVE_APPLICATIONS_FOLDER_ID"
+  tracker_sheet_title: "Job Application Tracker - 2026"
+  tracker_sheet_id_env: "GSHEET_TRACKER_ID"
+  tracker_tab: "Job Applications"
+  tracker_append_range: "Job Applications!B22:I200"
+  reports_sheet_title: "QA Leadership Job Reports - 2026"
+  reports_sheet_id_env: "GSHEET_REPORTS_ID"
+  reports_sync_tab: "Tracker Sync"
+  reports_template_tab: "Report Template"
+  reports_dashboard_tab: "Dashboard"
+  preserve_dashboard_charts: true

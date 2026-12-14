@@ -1,0 +1,87 @@
+export interface JobRecord {
+  id: number;
+  dedup_key: string;
+  portal: string;
+  url: string;
+  title: string;
+  company: string;
+  location: string;
+  work_mode: string;
+  salary: string;
+  posted_date: string;
+  jd_text: string;
+  verification_status: string;
+  fit_score: number;
+  fit_breakdown: Record<string, number>;
+  watchouts: string[];
+  ats_collision_flag: boolean;
+  ats_notes: string;
+  verdict: string;
+  status: string;
+  archetype: string;
+  cv_path: string;
+  cover_letter_path: string;
+  audit_notes_path: string;
+  drive_folder_url: string;
+  drive_cv_url: string;
+  drive_cl_url: string;
+  tracker_synced: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReviewLoop {
+  id: number;
+  job_id: number;
+  loop_number: number;
+  score: number;
+  passed: boolean;
+  dimensions: Record<string, number>;
+  findings: string[];
+  advisor_escalated: boolean;
+  advisor_notes: string;
+  audit_notes_md: string;
+  created_at: string;
+}
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...init,
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(body || `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getDashboard: () => req<any>("/api/dashboard"),
+  getJobs: (status?: string) => req<{ jobs: JobRecord[] }>(status ? `/api/jobs?status=${status}` : "/api/jobs"),
+  getJobDetail: (id: number) => req<any>(`/api/jobs/${id}`),
+  discover: (payload: Record<string, unknown>) =>
+    req<any>("/api/jobs/discover", { method: "POST", body: JSON.stringify(payload) }),
+  runFull: (payload: Record<string, unknown>) =>
+    req<any>("/api/pipeline/run-full", { method: "POST", body: JSON.stringify(payload) }),
+  decision: (id: number, action: "approve" | "hold" | "discard" | "mark_applied") =>
+    req<any>(`/api/jobs/${id}/decision`, { method: "POST", body: JSON.stringify({ action }) }),
+  generate: (id: number, archetype?: string) =>
+    req<any>(`/api/jobs/${id}/generate`, { method: "POST", body: JSON.stringify({ archetype }) }),
+  review: (id: number, auto_revise = true) =>
+    req<any>(`/api/jobs/${id}/review`, { method: "POST", body: JSON.stringify({ auto_revise }) }),
+  sync: (id: number) => req<any>(`/api/jobs/${id}/sync`, { method: "POST" }),
+  prefill: (id: number) => req<any>(`/api/jobs/${id}/prefill`, { method: "POST" }),
+  getConfig: () => req<any>("/api/config"),
+  updateThresholds: (payload: Record<string, unknown>) =>
+    req<any>("/api/config/thresholds", { method: "PUT", body: JSON.stringify(payload) }),
+  saveCredentials: (portal: string, email: string, password: string) =>
+    req<any>("/api/credentials", { method: "PUT", body: JSON.stringify({ portal, email, password }) }),
+  deleteCredentials: (portal: string) =>
+    req<any>(`/api/credentials/${encodeURIComponent(portal)}`, { method: "DELETE" }),
+  upsertPortal: (payload: Record<string, unknown>) =>
+    req<any>("/api/portals", { method: "POST", body: JSON.stringify(payload) }),
+  deletePortal: (portal: string) =>
+    req<any>(`/api/portals/${encodeURIComponent(portal)}`, { method: "DELETE" }),
+  getPermissions: () => req<{ matrix: any[] }>("/api/permissions"),
+};

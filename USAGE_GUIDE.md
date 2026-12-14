@@ -1,0 +1,136 @@
+# Usage Guide — Hermes Agentic Job Ops
+
+This guide walks through first-time setup, daily operations in the Web Dashboard (`http://127.0.0.1:8420`), standalone CLI commands, and driving the pipeline from Hermes Desktop or any cross-CLI harness.
+
+---
+
+## 1. First-Time Setup
+
+### Option A: Interactive Setup via the Web Dashboard (Recommended)
+1. **Start the local server:**
+   ```bash
+   cd hermes-job-ops
+   .venv/bin/python -m src.cli ui
+   ```
+   Open `http://127.0.0.1:8420` in your browser.
+2. **Check the `System Setup` banner on Tab 0 (`Dashboard & Today`):**
+   - **Providers:** Should show `READY` when `9Router` (`http://localhost:20128/v1`) or an API key in `.env` is active.
+   - **Master CV:** Should show `READY` (`data/master_cv.docx`).
+   - **ego-lite:** Should show `READY` once `ego lite.app` onboarding is completed.
+   - **Portal Creds:** Click **Configure Credentials & Portals →** to jump straight to **Tab 5**.
+3. **Enter Local-Only Portal Credentials (Tab 5 → `Local-Only Portal Credentials Vault`):**
+   - Select a portal (`linkedin`, `naukri`, `indeed`, or any custom portal you added).
+   - Enter your **Email / Username** and **Password**.
+   - Click **Save Local Credentials**. Credentials are written strictly to gitignored `config/credentials.local.yaml` with `chmod 600` permissions, never synced online, and never returned in API responses (only `SET` / `NOT SET` is shown).
+4. **Add Extra Portals to Scrape (Tab 5 → `Add / Configure Scrape Portals`):**
+   - Enter a **Portal Name / Slug** (e.g., `instahyre`, `wellfound`, `cutshort`).
+   - Choose **Primary Driver**:
+     - `bs4` (`httpx` + `BeautifulSoup4`) for static/public job pages.
+     - `ego-lite` (`ego-browser`) for JS-heavy or authenticated portals.
+   - Choose **Auth Mode** (`public`, `browser_session`, or `browser_session_or_local_env`).
+   - Paste one or more `https://...` **Search URLs** and set the **Rate Limit (RPM)**.
+   - Click **Add / Update Portal**. It immediately appears in **Tab 1 (`Phase A: Discovery`)** and in the credentials vault dropdown.
+
+### Option B: Interactive Setup via CLI
+```bash
+.venv/bin/python -m src.cli setup
+.venv/bin/python -m src.cli doctor
+```
+`setup` auto-wires `config/config.yaml`, lets you enter masked portal passwords (`hide_input=True`), and lets you register new portals from the terminal.
+
+---
+
+## 2. Daily Job Operations Workflow (Web UI & CLI)
+
+### Tab 0 — `Dashboard & Today`
+- **Today's Snapshot:** Tracks roles discovered today, pending human approvals, drafts currently in recruiter review, and jobs synced to Drive/Sheets today.
+- **Pipeline Funnel & Analytics:** Shows `Applied`, `Ready to Apply`, `Decision Pending`, `Discarded`, work-mode split (`Remote`, `Gurugram`, `Delhi`, `Noida`), and channel yield.
+- **Provider Health & Token Telemetry:** Displays live provider readiness and token burn broken down by step and tier (`worker` vs. `advisor`).
+- **Quick-Run Controls:** Trigger **Run Phase A Discovery** or **Run Full Pipeline (Sample)** in one click.
+
+---
+
+### Tab 1 — `Phase A: Discovery` (Triage & Approval Gate)
+1. **Scan a Portal or Paste a JD:**
+   - Click **Scan `<portal>`** on any portal card, **or** paste a company, title, location, URL, and raw JD text into **Ingest JD / Direct Portal URL** and click **Run Phase A Discovery & Fitment**.
+   - CLI equivalent:
+     ```bash
+     .venv/bin/python -m src.cli discover --url "https://..." --portal direct_ats
+     # or from a local file:
+     .venv/bin/python -m src.cli discover --jd-file examples/sample_jd.md --company "Acme" --title "Test Architect"
+     ```
+2. **Review the Scorecard & Guardrails:**
+   - Checks O(1) SQLite deduplication and `Job Application Tracker - 2026`.
+   - Scores `/10` with Location Hierarchy weighting (`Remote > Gurugram > Delhi > Noida`).
+   - Flags **ATS Multi-Requisition Collisions** (Workday, Oracle Recruiting Cloud, Greenhouse) and escalates borderline (`6.0–7.5 / 10`) or multi-req roles to `frontier-advisor`.
+3. **Human Approval Gate:**
+   - Click **Approve for Prep** (moves you to Tab 2), **Hold**, or **Discard**.
+   - Unapproved or discarded jobs are blocked from Phase B CV generation unless `--force` is passed via CLI.
+
+---
+
+### Tab 2 — `Phase B1: CV & Cover Letter Studio`
+1. Select the approved job and verify or override its **Role Archetype** (`Test Architect / QA Modernization`, `QA Delivery Lead / Manager`, `AI & Quality Intelligence Architect`, `Senior / Principal SDET`, `Mobile/API QA Lead`).
+2. Click **Generate / Regenerate in staging/** (or run CLI):
+   ```bash
+   .venv/bin/python -m src.cli generate --job-id 1
+   ```
+3. Inspect:
+   - **Zero-Fabrication & Anti-Contamination Linter:** Confirms zero banned AI clichés (`results-driven`, `dynamic`, `passionate about`, `tapestry`, `testament to`, `synergy`, `delve`) and zero leftover company/req artifacts.
+   - **Staged Preview:** View the generated CV and Cover Letter text stored inside `staging/<YYYY-MM-DD>/<Company_Name>/`.
+
+---
+
+### Tab 3 — `Phase B2: Recruiter Red-Team Gate`
+1. Click **Re-Run Read-Only Red-Team Gate** (or run CLI):
+   ```bash
+   .venv/bin/python -m src.cli review --job-id 1
+   ```
+2. **How the Loop Works:**
+   - The strictly read-only `recruiter-redteam-review` audits the staged `.docx` files against the JD and Master CV.
+   - **Score `>= 7.0`:** Passes immediately (`status: ready_to_sync`).
+   - **Loop 1 `< 7.0`:** Escalates a compact packet to `frontier-advisor`, writes `Recruiter_Audit_Notes.md`, and automatically hands back to `cv-coverletter-builder` for **Loop 2** revision (capped at `max_review_loops: 2`).
+   - If Loop 2 still scores `< 7.0`, automatic looping stops (`review_failed`) for manual intervention.
+
+---
+
+### Tab 4 — `Phase C: Drive Sync & Portal Prefill`
+1. **Sync to Google Drive & Sheets:**
+   - Click **Sync Drive & Sheets** (or run `.venv/bin/python -m src.cli sync --job-id 1`).
+   - Uploads the approved `.docx` CV and Cover Letter to `job_applications/<YYYY-MM-DD>/<Company_Name>/` and appends a targeted row to `Job Application Tracker - 2026` (`Job Applications!B22:I200`) without touching charts.
+2. **Launch `ego-lite` Prefill Helper:**
+   - Click **Launch ego-lite Prefill (Pause Before Submit)** (or run `.venv/bin/python -m src.cli prefill --job-id 1`).
+   - Opens an isolated `ego-browser` TaskSpace, navigates to the application URL, attaches your staged `.docx` CV if a file input exists, and hands control off to you **before** clicking `Submit` (`allow_submit: false` is hard-blocked).
+3. **Confirm Submission:**
+   - After manually clicking Submit on the portal, click **Confirm Submitted (Mark Applied)** to update SQLite funnel metrics.
+
+---
+
+### Tab 5 — `Config & Permissions`
+- **Local-Only Portal Credentials Vault:** Add, rotate, or clear local portal logins (`config/credentials.local.yaml`, `chmod 600`).
+- **Add / Configure Scrape Portals:** Add, tune, or delete job portals (`config/config.yaml`).
+- **Review Gate & Runtime Controls:** Adjust `review_threshold`, `max_review_loops`, or toggle `dry_run`.
+- **Least-Privilege Tool Matrix:** Read-only audit view of allowed/denied actions and Hermes `toolsets` per agent role.
+
+---
+
+## 3. Using with Hermes Desktop & Other AI CLIs
+
+Open your AI CLI inside the `hermes-job-ops` repository root (which loads `AGENTS.md`, `CLAUDE.md`, and `.agents/skills/*/SKILL.md` automatically):
+
+- **Phase A Prompt:** *"Use `job-discovery-triage` to evaluate this JD URL `<url>` and stop for my approval before generating documents."*
+- **Phase B Prompt:** *"Job #4 is approved. Run `cv-coverletter-builder` and `recruiter-redteam-review` and show me the Loop score and lint status."*
+- **Phase C Prompt:** *"Job #4 passed Red-Team. Run `gdrive-tracker-sync` and launch `portal-autofill` without submitting."*
+
+---
+
+## 4. Dry-Run Demo & Troubleshooting
+
+- **Safe Offline Demo:** Run the entire pipeline against mock providers and sample fixtures in `examples/`:
+  ```bash
+  .venv/bin/python -m examples.run_dry_run_demo
+  .venv/bin/python -m src.cli ui --dry-run
+  ```
+- **9Router Offline:** Ensure 9Router is listening on `http://localhost:20128/v1`, or set a backup API key (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`) in `.env` so `llm_router.py` fails over automatically.
+- **`ego-browser` Missing:** Open `ego lite.app` once to finish onboarding (`~/.local/bin/ego-browser`), then re-run `.venv/bin/python -m src.cli doctor`.
+- **Moving to Another macOS User:** Follow [MOVE_TO_ANOTHER_USER.md](MOVE_TO_ANOTHER_USER.md).

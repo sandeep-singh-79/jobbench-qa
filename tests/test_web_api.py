@@ -1,0 +1,133 @@
+"""Tests for FastAPI stage endpoints and dashboard telemetry APIs."""
+
+from __future__ import annotations
+
+import shutil
+import stat
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from src.config import EXAMPLE_CONFIG_PATH
+from src.web.app import create_app
+
+
+def test_web_api_full_stage_flow(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg_copy = tmp_path / "config.yaml"
+    shutil.copy(EXAMPLE_CONFIG_PATH, cfg_copy)
+    app = create_app(
+        config_path=cfg_copy,
+        dry_run=True,
+        db_path_override=tmp_path / "web_test.db",
+    )
+    client = TestClient(app)
+
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/api/permissions").json()["matrix"]
+
+    disc = client.post(
+        "/api/jobs/discover",
+        json={
+            "company": "WebTest Corp",
+            "title": "Principal Test Architect",
+            "location": "Remote",
+            "jd_text": "Playwright, REST-Assured, CI/CD, OpenTelemetry quality engineering.",
+        },
+    )
+    assert disc.status_code == 200
+    jid = disc.json()["job_id"]
+
+    dec = client.post(f"/api/jobs/{jid}/decision", json={"action": "approve"})
+    assert dec.status_code == 200
+    assert dec.json()["status"] == "approved"
+
+    gen = client.post(f"/api/jobs/{jid}/generate", json={})
+    assert gen.status_code == 200
+    assert gen.json()["lint"]["passed"] is True
+
+    rev = client.post(f"/api/jobs/{jid}/review", json={"auto_revise": True})
+    assert rev.status_code == 200
+    assert rev.json()["passed"] is True
+
+    sync_res = client.post(f"/api/jobs/{jid}/sync")
+    assert sync_res.status_code == 200
+    assert sync_res.json()["tracker"]["synced"] is True
+
+    prefill = client.post(f"/api/jobs/{jid}/prefill")
+    assert prefill.status_code == 200
+    assert prefill.json()["submitted"] is False
+    assert prefill.json()["status"] == "prefilled_awaiting_submit"
+
+    dash = client.get("/api/dashboard").json()
+    assert dash["funnel"]["total_surfaced"] == 1
+    assert "setup_checklist" in dash
+
+
+def test_in_app_credentials_and_dynamic_portals(tmp_path: Path):
+    cfg_copy = tmp_path / "config.yaml"
+    cred_path = tmp_path / "credentials.local.yaml"
+    raw = EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8").replace(
+        'credentials_file: "config/credentials.local.yaml"',
+        f'credentials_file: "{cred_path}"',
+    )
+    cfg_copy.write_text(raw, encoding="utf-8")
+
+    app = create_app(
+        config_path=cfg_copy,
+        dry_run=True,
+        db_path_override=tmp_path / "portal_test.db",
+    )
+    client = TestClient(app)
+
+    # 1. Add custom portal
+    add_res = client.post(
+        "/api/portals",
+        json={
+            "name": "instahyre",
+            "driver": "bs4",
+            "fallback_driver": "ego-lite",
+            "auth_mode": "browser_session_or_local_env",
+            "search_urls": ["https://www.instahyre.com/search-jobs/"],
+            "rate_limit_rpm": 10,
+        },
+    )
+    assert add_res.status_code == 200
+    assert "instahyre" in add_res.json()["config"]["portals"]
+
+    # Reject SSRF / non-http URLs when adding portals
+    bad_portal = client.post(
+        "/api/portals",
+        json={
+            "name": "badportal",
+            "driver": "bs4",
+            "search_urls": ["http://127.0.0.1:8420/api/config"],
+        },
+    )
+    assert bad_portal.status_code == 400
+
+    # 2. Save credentials for custom portal locally (chmod 600, zero secret echo)
+    cred_res = client.put(
+        "/api/credentials",
+        json={
+            "portal": "instahyre",
+            "email": "testuser@example.com",
+            "password": "my-local-only-password",
+        },
+    )
+    assert cred_res.status_code == 200
+    body_text = cred_res.text
+    assert "my-local-only-password" not in body_text
+    assert "testuser@example.com" not in body_text
+    assert cred_res.json()["portal_credentials"]["instahyre"]["email_status"] == "SET"
+    assert cred_res.json()["portal_credentials"]["instahyre"]["password_status"] == "SET"
+    assert stat.S_IMODE(cred_path.stat().st_mode) == 0o600
+
+    # 3. Clear credentials and delete custom portal
+    del_cred = client.delete("/api/credentials/instahyre")
+    assert del_cred.status_code == 200
+    assert del_cred.json()["portal_credentials"]["instahyre"]["password_status"] == "NOT SET"
+
+    del_portal = client.delete("/api/portals/instahyre")
+    assert del_portal.status_code == 200
+    assert "instahyre" not in del_portal.json()["config"]["portals"]

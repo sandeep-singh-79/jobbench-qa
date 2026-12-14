@@ -1,0 +1,467 @@
+"""Configuration, secret status inspection, and local-only credential helpers."""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+import httpx
+import yaml
+from dotenv import dotenv_values
+from pydantic import BaseModel, Field
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG_PATH = REPO_ROOT / "config" / "config.yaml"
+EXAMPLE_CONFIG_PATH = REPO_ROOT / "config" / "config.example.yaml"
+DEFAULT_ENV_PATH = REPO_ROOT / ".env"
+
+
+class ProviderConfig(BaseModel):
+    label: str
+    transport: str = "openai_compatible"
+    base_url: str = ""
+    key_env: str = ""
+    allow_empty_key: bool = False
+    timeout_seconds: int = 60
+    models: list[str] = Field(default_factory=list)
+
+
+class TierConfig(BaseModel):
+    primary: str
+    fallback_chain: list[str] = Field(default_factory=list)
+    max_tokens: int = 4096
+    temperature: float = 0.2
+
+
+class StepOverrideConfig(BaseModel):
+    tier: str = "worker"
+    primary: str | None = None
+    fallback_chain: list[str] = Field(default_factory=list)
+    max_tokens: int | None = None
+
+
+class EscalationConfig(BaseModel):
+    ats_multi_req_collision: bool = True
+    borderline_fit_min: float = 6.0
+    borderline_fit_max: float = 7.5
+    review_score_below: float = 7.0
+
+
+class ReviewGateConfig(BaseModel):
+    review_threshold: float = 7.0
+    max_review_loops: int = 2
+    banned_phrases: list[str] = Field(
+        default_factory=lambda: [
+            "results-driven",
+            "dynamic",
+            "passionate about",
+            "tapestry",
+            "testament to",
+            "synergy",
+            "delve",
+        ]
+    )
+
+
+class LocationRule(BaseModel):
+    mode: str
+    keywords: list[str] = Field(default_factory=list)
+    priority_rank: int = 1
+    weight_bonus: float = 0.0
+
+
+class CandidateConfig(BaseModel):
+    master_cv_local_fallback: str = "examples/sample_master_cv.docx"
+    target_roles: list[str] = Field(default_factory=list)
+    archetypes: list[str] = Field(default_factory=list)
+    min_years_experience: int = 8
+    availability_note: str = "Available from configured notice end date"
+    location_hierarchy: list[LocationRule] = Field(default_factory=list)
+    downrank_5day_onsite: bool = True
+
+
+class PortalConfig(BaseModel):
+    enabled: bool = True
+    driver: str = "bs4"
+    fallback_driver: str = "ego-lite"
+    auth_mode: str = "public"
+    credentials_env_prefix: str = ""
+    ego_space: str = ""
+    search_urls: list[str] = Field(default_factory=list)
+    rate_limit_rpm: int = 15
+    multi_req_ats_platforms: list[str] = Field(default_factory=list)
+    allow_submit: bool = False
+
+
+class GoogleDriveConfig(BaseModel):
+    master_prompt_title: str = "Daily_Job_Application_Master_Prompt.md"
+    master_prompt_id_env: str = "GDRIVE_MASTER_PROMPT_ID"
+    master_cv_title: str = "Master_CV_Template.docx"
+    master_cv_id_env: str = "GDRIVE_MASTER_CV_ID"
+    applications_folder_title: str = "job_applications"
+    applications_folder_id_env: str = "GDRIVE_APPLICATIONS_FOLDER_ID"
+    tracker_sheet_title: str = "Job Application Tracker - 2026"
+    tracker_sheet_id_env: str = "GSHEET_TRACKER_ID"
+    tracker_tab: str = "Job Applications"
+    tracker_append_range: str = "Job Applications!B22:I200"
+    reports_sheet_title: str = "QA Leadership Job Reports - 2026"
+    reports_sheet_id_env: str = "GSHEET_REPORTS_ID"
+    reports_sync_tab: str = "Tracker Sync"
+    reports_template_tab: str = "Report Template"
+    reports_dashboard_tab: str = "Dashboard"
+    preserve_dashboard_charts: bool = True
+
+
+class AppSection(BaseModel):
+    name: str = "Agentic Job Ops"
+    dry_run: bool = False
+    timezone: str = "Asia/Kolkata"
+    candidate_slug: str = "Candidate_Name"
+
+
+class WebUISection(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = 8420
+
+
+class StorageSection(BaseModel):
+    db_path: str = "data/state.db"
+    staging_dir: str = "staging"
+    credentials_file: str = "config/credentials.local.yaml"
+    memory_file: str = "MEMORY.md"
+    user_file: str = "USER.md"
+
+
+class AppConfig(BaseModel):
+    app: AppSection = Field(default_factory=AppSection)
+    web_ui: WebUISection = Field(default_factory=WebUISection)
+    storage: StorageSection = Field(default_factory=StorageSection)
+    providers: dict[str, ProviderConfig] = Field(default_factory=dict)
+    tiers: dict[str, TierConfig] = Field(default_factory=dict)
+    steps: dict[str, StepOverrideConfig] = Field(default_factory=dict)
+    escalation: EscalationConfig = Field(default_factory=EscalationConfig)
+    review_gate: ReviewGateConfig = Field(default_factory=ReviewGateConfig)
+    candidate: CandidateConfig = Field(default_factory=CandidateConfig)
+    portals: dict[str, PortalConfig] = Field(default_factory=dict)
+    google_drive: GoogleDriveConfig = Field(default_factory=GoogleDriveConfig)
+
+
+def load_env_dict(env_path: Path | None = None) -> dict[str, str]:
+    """Load merged environment variables without mutating process env unnecessarily."""
+    merged: dict[str, str] = {}
+    hermes_env = Path.home() / ".hermes" / ".env"
+    if hermes_env.exists():
+        for k, v in dotenv_values(hermes_env).items():
+            if v is not None:
+                merged[k] = v
+    target_env = env_path or DEFAULT_ENV_PATH
+    if target_env.exists():
+        for k, v in dotenv_values(target_env).items():
+            if v is not None:
+                merged[k] = v
+    for k, v in os.environ.items():
+        merged[k] = v
+    return merged
+
+
+def resolve_config_path(config_path: Path | None = None) -> Path:
+    if config_path is not None:
+        return config_path
+    if DEFAULT_CONFIG_PATH.exists():
+        return DEFAULT_CONFIG_PATH
+    return EXAMPLE_CONFIG_PATH
+
+
+def load_config(config_path: Path | None = None, env_path: Path | None = None) -> AppConfig:
+    """Load and validate config YAML, applying safe env overrides (no secret storage)."""
+    path = resolve_config_path(config_path)
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    cfg = AppConfig.model_validate(raw)
+    env = load_env_dict(env_path)
+    if env.get("CANDIDATE_SLUG"):
+        cfg.app.candidate_slug = env["CANDIDATE_SLUG"]
+    return cfg
+
+
+def resolve_path(rel_or_abs: str, root: Path = REPO_ROOT) -> Path:
+    p = Path(rel_or_abs)
+    return p if p.is_absolute() else (root / p)
+
+
+def to_repo_relative(path: Path, root: Path = REPO_ROOT) -> str:
+    """Store paths relative to REPO_ROOT when possible for portability."""
+    resolved = path.resolve()
+    root_resolved = root.resolve()
+    if root_resolved in resolved.parents:
+        return str(resolved.relative_to(root_resolved))
+    return str(path)
+
+
+def ensure_within_dir(target: Path, allowed_root: Path) -> Path:
+    """Prevent path traversal outside an allowed directory."""
+    resolved_target = target.resolve()
+    resolved_root = allowed_root.resolve()
+    if resolved_target != resolved_root and resolved_root not in resolved_target.parents:
+        raise PermissionError(f"Path '{resolved_target}' escapes allowed directory '{resolved_root}'.")
+    return resolved_target
+
+
+def probe_9router(base_url: str = "http://localhost:20128/v1", timeout: float = 1.5) -> tuple[bool, list[str]]:
+    """Check whether local 9Router gateway is reachable and return advertised model IDs."""
+    url = base_url.rstrip("/") + "/models"
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.get(url)
+            if resp.status_code == 200:
+                data = resp.json()
+                models = [m["id"] for m in data.get("data", []) if isinstance(m, dict) and "id" in m]
+                return True, models
+    except (httpx.HTTPError, ValueError) as exc:
+        _ = exc
+    return False, []
+
+
+def check_provider_health(cfg: AppConfig, env_path: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Return non-secret provider readiness (SET / NOT SET / REACHABLE)."""
+    env = load_env_dict(env_path)
+    status: dict[str, dict[str, Any]] = {}
+    for name, prov in cfg.providers.items():
+        key_set = bool(env.get(prov.key_env, "").strip()) if prov.key_env else False
+        reachable: bool | None = None
+        live_models: list[str] = []
+        if name == "9router" or "localhost" in prov.base_url or "127.0.0.1" in prov.base_url:
+            reachable, live_models = probe_9router(prov.base_url)
+        ready = (
+            prov.transport == "mock"
+            or (reachable is True)
+            or (key_set and (reachable is not False))
+        )
+        status[name] = {
+            "label": prov.label,
+            "transport": prov.transport,
+            "base_url": prov.base_url,
+            "key_env": prov.key_env or None,
+            "key_status": "SET" if key_set else ("NOT_REQUIRED" if prov.allow_empty_key else "NOT SET"),
+            "reachable": reachable,
+            "ready": ready,
+            "models": live_models if live_models else prov.models,
+        }
+    return status
+
+
+def _load_local_credentials_file(cfg: AppConfig) -> dict[str, dict[str, str]]:
+    cred_path = resolve_path(cfg.storage.credentials_file)
+    if not cred_path.exists():
+        return {}
+    try:
+        data = yaml.safe_load(cred_path.read_text(encoding="utf-8")) or {}
+        portals = data.get("portals", {})
+        if isinstance(portals, dict):
+            return {
+                str(k): {
+                    "email": str(v.get("email", "") or ""),
+                    "password": str(v.get("password", "") or ""),
+                }
+                for k, v in portals.items()
+                if isinstance(v, dict)
+            }
+    except (OSError, yaml.YAMLError):
+        return {}
+    return {}
+
+
+def get_portal_credentials(
+    portal_name: str,
+    cfg: AppConfig,
+    env_path: Path | None = None,
+) -> tuple[str, str]:
+    """Read local-only portal credentials for ego-lite login. NEVER pass to LLMs or logs."""
+    env = load_env_dict(env_path)
+    prefix = (cfg.portals.get(portal_name).credentials_env_prefix if portal_name in cfg.portals else "") or portal_name.upper()
+    email = env.get(f"{prefix}_EMAIL", "").strip()
+    password = env.get(f"{prefix}_PASSWORD", "").strip()
+    if email and password:
+        return email, password
+    file_creds = _load_local_credentials_file(cfg).get(portal_name, {})
+    return (
+        email or file_creds.get("email", "").strip(),
+        password or file_creds.get("password", "").strip(),
+    )
+
+
+def check_portal_credentials_status(cfg: AppConfig, env_path: Path | None = None) -> dict[str, dict[str, str]]:
+    """Return ONLY SET / NOT SET status for portal credentials — never return secrets."""
+    file_portals = set(_load_local_credentials_file(cfg).keys())
+    configured_portals = {
+        name for name, p in cfg.portals.items() if p.auth_mode != "public" or name in file_portals
+    }
+    all_names = sorted(configured_portals | file_portals | {"linkedin", "naukri", "indeed"})
+    result: dict[str, dict[str, str]] = {}
+    for portal_name in all_names:
+        email, password = get_portal_credentials(portal_name, cfg, env_path=env_path)
+        result[portal_name] = {
+            "email_status": "SET" if email else "NOT SET",
+            "password_status": "SET" if password else "NOT SET",
+            "source": "env_or_local_yaml" if (email and password) else "none",
+        }
+    return result
+
+
+def save_portal_credentials(
+    portal_name: str,
+    email: str,
+    password: str,
+    cfg: AppConfig,
+) -> Path:
+    """Persist portal credentials ONLY in gitignored local YAML with 0600 permissions."""
+    slug = re.sub(r"[^a-z0-9_]+", "_", portal_name.strip().lower()).strip("_")
+    if not slug:
+        raise ValueError("Invalid portal name.")
+    if not email.strip() or not password:
+        raise ValueError("Both email/username and password are required.")
+
+    cred_path = resolve_path(cfg.storage.credentials_file)
+    cred_path.parent.mkdir(parents=True, exist_ok=True)
+    existing: dict[str, Any] = {}
+    if cred_path.exists():
+        try:
+            existing = yaml.safe_load(cred_path.read_text(encoding="utf-8")) or {}
+        except (OSError, yaml.YAMLError):
+            existing = {}
+
+    portals_block = existing.get("portals")
+    if not isinstance(portals_block, dict):
+        portals_block = {}
+    portals_block[slug] = {
+        "email": email.strip(),
+        "password": password,
+    }
+    existing["portals"] = portals_block
+    cred_path.write_text(yaml.safe_dump(existing, sort_keys=False), encoding="utf-8")
+    os.chmod(cred_path, 0o600)
+    return cred_path
+
+
+def delete_portal_credentials(portal_name: str, cfg: AppConfig) -> bool:
+    """Remove locally stored credentials for a portal from gitignored credentials.local.yaml."""
+    slug = re.sub(r"[^a-z0-9_]+", "_", portal_name.strip().lower()).strip("_")
+    cred_path = resolve_path(cfg.storage.credentials_file)
+    if not cred_path.exists():
+        return False
+    existing = yaml.safe_load(cred_path.read_text(encoding="utf-8")) or {}
+    portals_block = existing.get("portals")
+    if isinstance(portals_block, dict) and slug in portals_block:
+        del portals_block[slug]
+        existing["portals"] = portals_block
+        cred_path.write_text(yaml.safe_dump(existing, sort_keys=False), encoding="utf-8")
+        os.chmod(cred_path, 0o600)
+        return True
+    return False
+
+
+def upsert_portal_config(
+    portal_name: str,
+    portal_cfg: PortalConfig,
+    cfg: AppConfig,
+    config_path: Path | None = None,
+) -> tuple[str, AppConfig]:
+    """Add or update a scrape portal in local gitignored config.yaml."""
+    slug = re.sub(r"[^a-z0-9_]+", "_", portal_name.strip().lower()).strip("_")
+    if not slug:
+        raise ValueError("Invalid portal name; use letters, digits, or underscores.")
+    if portal_cfg.driver not in ("ego-lite", "bs4"):
+        raise ValueError("Portal driver must be 'ego-lite' or 'bs4'.")
+    if portal_cfg.fallback_driver not in ("ego-lite", "bs4"):
+        raise ValueError("Fallback driver must be 'ego-lite' or 'bs4'.")
+
+    cfg.portals[slug] = portal_cfg
+    target = config_path or DEFAULT_CONFIG_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    return slug, cfg
+
+
+def delete_portal_config(
+    portal_name: str,
+    cfg: AppConfig,
+    config_path: Path | None = None,
+) -> bool:
+    """Delete a custom portal from local config.yaml."""
+    slug = re.sub(r"[^a-z0-9_]+", "_", portal_name.strip().lower()).strip("_")
+    if slug not in cfg.portals:
+        return False
+    del cfg.portals[slug]
+    target = config_path or DEFAULT_CONFIG_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    return True
+
+
+def redact_config_for_ui(cfg: AppConfig, env_path: Path | None = None) -> dict[str, Any]:
+    """Return config representation safe for UI/API inspection (no secret values)."""
+    data = cfg.model_dump()
+    data["provider_health"] = check_provider_health(cfg, env_path=env_path)
+    data["portal_credentials_status"] = check_portal_credentials_status(cfg, env_path=env_path)
+    return data
+
+
+def auto_wire_local_config(
+    output_path: Path | None = None,
+    env_path: Path | None = None,
+) -> Path:
+    """Generate gitignored config/config.yaml wired to active local providers and fallbacks."""
+    target = output_path or DEFAULT_CONFIG_PATH
+    base_cfg = load_config(EXAMPLE_CONFIG_PATH, env_path=env_path)
+    health = check_provider_health(base_cfg, env_path=env_path)
+
+    worker_candidates: list[str] = []
+    advisor_candidates: list[str] = []
+
+    if health.get("9router", {}).get("ready"):
+        live = set(health["9router"].get("models", []))
+        worker_model = "ag/claude-sonnet-4-6" if (not live or "ag/claude-sonnet-4-6" in live) else next(iter(live))
+        advisor_model = (
+            "ag/claude-opus-4-6-thinking"
+            if (not live or "ag/claude-opus-4-6-thinking" in live)
+            else ("ag/claude-opus-5-5" if "ag/claude-opus-5-5" in live else worker_model)
+        )
+        worker_candidates.append(f"9router/{worker_model}")
+        advisor_candidates.append(f"9router/{advisor_model}")
+        if not live or "ag/gemini-3.8-flash" in live:
+            worker_candidates.append("9router/ag/gemini-3.8-flash")
+        if not live or "ag/gemini-3.1-pro-high" in live:
+            advisor_candidates.append("9router/ag/gemini-3.1-pro-high")
+
+    external_map = [
+        ("anthropic", "anthropic/claude-sonnet-4-6", "anthropic/claude-opus-4-6"),
+        ("gemini", "gemini/gemini-2.5-flash", "gemini/gemini-2.5-pro"),
+        ("openai", "openai/gpt-4.1-mini", "openai/o3"),
+        ("openrouter", "openrouter/anthropic/claude-sonnet-4-6", "openrouter/anthropic/claude-opus-4-6"),
+    ]
+    for pname, w_ref, a_ref in external_map:
+        if health.get(pname, {}).get("ready"):
+            worker_candidates.append(w_ref)
+            advisor_candidates.append(a_ref)
+
+    # Always keep configured external slots in fallback chain after active ones
+    for _, w_ref, a_ref in external_map:
+        if w_ref not in worker_candidates:
+            worker_candidates.append(w_ref)
+        if a_ref not in advisor_candidates:
+            advisor_candidates.append(a_ref)
+
+    if not any(health.get(p, {}).get("ready") for p in ("9router", "anthropic", "gemini", "openai", "openrouter")):
+        base_cfg.app.dry_run = True
+        worker_candidates.insert(0, "mock/mock-worker")
+        advisor_candidates.insert(0, "mock/mock-advisor")
+
+    base_cfg.tiers["worker"].primary = worker_candidates[0]
+    base_cfg.tiers["worker"].fallback_chain = worker_candidates[1:]
+    base_cfg.tiers["advisor"].primary = advisor_candidates[0]
+    base_cfg.tiers["advisor"].fallback_chain = advisor_candidates[1:]
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(yaml.safe_dump(base_cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    return target

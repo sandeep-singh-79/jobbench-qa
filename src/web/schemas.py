@@ -1,0 +1,54 @@
+"""Pydantic schemas for the FastAPI local dashboard API."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class DiscoverRequest(BaseModel):
+    portal: str | None = None
+    url: str | None = None
+    jd_text: str | None = None
+    title: str | None = None
+    company: str | None = None
+    location: str | None = None
+
+
+class DecisionRequest(BaseModel):
+    action: Literal["approve", "hold", "discard", "mark_applied"]
+
+
+class GenerateRequest(BaseModel):
+    archetype: str | None = None
+
+
+class ReviewRequest(BaseModel):
+    auto_revise: bool = True
+
+
+class ConfigUpdateRequest(BaseModel):
+    dry_run: bool | None = None
+    review_threshold: float | None = Field(default=None, ge=1.0, le=10.0)
+    max_review_loops: int | None = Field(default=None, ge=1, le=5)
+    ats_multi_req_collision: bool | None = None
+    borderline_fit_min: float | None = Field(default=None, ge=0.0, le=10.0)
+    borderline_fit_max: float | None = Field(default=None, ge=0.0, le=10.0)
+    review_score_below: float | None = Field(default=None, ge=0.0, le=10.0)
+
+
+class PortalCredentialsRequest(BaseModel):
+    portal: str = Field(min_length=1, max_length=64)
+    email: str = Field(min_length=1, max_length=254)
+    password: str = Field(min_length=1, max_length=512)
+
+
+class PortalUpsertRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    driver: Literal["ego-lite", "bs4"] = "bs4"
+    fallback_driver: Literal["ego-lite", "bs4"] = "ego-lite"
+    auth_mode: Literal["public", "browser_session", "browser_session_or_local_env"] = "public"
+    search_urls: list[str] = Field(default_factory=list)
+    rate_limit_rpm: int = Field(default=12, ge=1, le=120)
+    enabled: bool = True

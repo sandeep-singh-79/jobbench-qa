@@ -1,0 +1,39 @@
+# Ready-to-copy snippet for ~/.hermes/config.yaml
+# Merge these sections into your Hermes Desktop / CLI configuration.
+
+model:
+  provider: "openai_compatible"
+  base_url: "http://localhost:20128/v1"
+  name: "ag/claude-sonnet-4-6"
+
+fallback_providers:
+  - provider: "anthropic"
+    model: "claude-sonnet-4-6"
+    api_key_env: "ANTHROPIC_API_KEY"
+  - provider: "gemini"
+    model: "gemini-2.5-flash"
+    api_key_env: "GEMINI_API_KEY"
+  - provider: "openai"
+    model: "gpt-4.1-mini"
+    api_key_env: "OPENAI_API_KEY"
+  - provider: "openrouter"
+    model: "anthropic/claude-sonnet-4-6"
+    api_key_env: "OPENROUTER_API_KEY"
+
+delegation:
+  enabled: true
+  max_concurrent: 3
+  frontier_advisor:
+    provider: "openai_compatible"
+    base_url: "http://localhost:20128/v1"
+    model: "ag/claude-opus-4-6-thinking"
+    toolsets: []   # Pure reasoning only — zero filesystem, terminal, web, or Drive tools
+
+toolsets:
+  portal-scraper: ["terminal", "web"]
+  job-discovery-triage: ["terminal", "file"]
+  cv-coverletter-builder: ["file", "terminal"]
+  recruiter-redteam-review: ["file"]        # Read-only; never grants edit/write
+  frontier-advisor: []                     # Tool-free pure reasoning consultant
+  gdrive-tracker-sync: ["terminal", "file"]
+  portal-autofill: ["terminal"]

@@ -1,0 +1,36 @@
+# Secrets & local-only credentials (NEVER commit)
+.env
+.env.*
+!.env.example
+config/config.yaml
+config/credentials.local.yaml
+config/*.local.yaml
+MEMORY.md
+USER.md
+MOVE_TO_ANOTHER_USER.md
+
+# Runtime state, SQLite, staging artifacts & logs
+data/*
+!data/.gitkeep
+staging/*
+!staging/.gitkeep
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Node / Vite UI
+ui/node_modules/
+ui/dist/
+.DS_Store

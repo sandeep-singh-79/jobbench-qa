@@ -1,0 +1,387 @@
+"""FastAPI application backing the local tabbed Web UI and stage triggers."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import yaml
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
+
+from src.config import (
+    DEFAULT_CONFIG_PATH,
+    REPO_ROOT,
+    PortalConfig,
+    check_portal_credentials_status,
+    check_provider_health,
+    delete_portal_config,
+    delete_portal_credentials,
+    ensure_within_dir,
+    redact_config_for_ui,
+    resolve_path,
+    save_portal_credentials,
+    upsert_portal_config,
+)
+from src.docx_engine import (
+    extract_master_cv_facts,
+    lint_document,
+    read_docx_text,
+    resolve_master_cv_path,
+)
+from src.permissions import PermissionDeniedError, get_permission_matrix
+from src.pipeline import (
+    RuntimeContext,
+    build_runtime,
+    run_discover,
+    run_generate,
+    run_prefill,
+    run_review,
+    run_sync,
+)
+from src.scrapers.base import validate_scrape_target
+from src.scrapers.ego_lite import EgoLiteScraper
+from src.web.schemas import (
+    ConfigUpdateRequest,
+    DecisionRequest,
+    DiscoverRequest,
+    GenerateRequest,
+    PortalCredentialsRequest,
+    PortalUpsertRequest,
+    ReviewRequest,
+)
+
+
+def create_app(
+    config_path: Path | None = None,
+    dry_run: bool = False,
+    db_path_override: Path | None = None,
+) -> FastAPI:
+    app = FastAPI(title="Agentic Job Ops Dashboard", version="0.1.0")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://127.0.0.1:5173", "http://localhost:5173", "http://127.0.0.1:8420"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def get_ctx() -> RuntimeContext:
+        return build_runtime(
+            config_path=config_path,
+            dry_run=dry_run,
+            db_path_override=db_path_override,
+        )
+
+    @app.get("/api/health")
+    def api_health() -> dict[str, Any]:
+        ctx = get_ctx()
+        return {
+            "status": "ok",
+            "dry_run": ctx.cfg.app.dry_run,
+            "ego_lite_available": EgoLiteScraper.is_available(),
+            "providers": check_provider_health(ctx.cfg),
+            "portal_credentials": check_portal_credentials_status(ctx.cfg),
+        }
+
+    @app.get("/api/dashboard")
+    def api_dashboard() -> dict[str, Any]:
+        ctx = get_ctx()
+        providers = check_provider_health(ctx.cfg)
+        creds = check_portal_credentials_status(ctx.cfg)
+        master_cv_exists = resolve_master_cv_path(ctx.cfg).exists()
+        missing_creds = [
+            name
+            for name, st in creds.items()
+            if (name in ctx.cfg.portals and ctx.cfg.portals[name].auth_mode != "public")
+            and (st["email_status"] != "SET" or st["password_status"] != "SET")
+        ]
+        return {
+            "today": ctx.db.get_today_snapshot(),
+            "funnel": ctx.db.get_funnel_metrics(),
+            "telemetry": ctx.db.get_telemetry_summary(),
+            "providers": providers,
+            "portal_credentials": creds,
+            "dry_run": ctx.cfg.app.dry_run,
+            "setup_checklist": {
+                "providers_ready": any(p.get("ready") for k, p in providers.items() if k != "mock"),
+                "master_cv_ready": master_cv_exists,
+                "ego_lite_ready": EgoLiteScraper.is_available(),
+                "portals_count": len(ctx.cfg.portals),
+                "credentials_set_count": sum(
+                    1 for st in creds.values() if st["email_status"] == "SET" and st["password_status"] == "SET"
+                ),
+                "missing_auth_portals": missing_creds,
+            },
+        }
+
+    @app.get("/api/jobs")
+    def api_list_jobs(status: str | None = None) -> dict[str, Any]:
+        ctx = get_ctx()
+        return {"jobs": ctx.db.list_jobs(status=status)}
+
+    @app.get("/api/jobs/{job_id}")
+    def api_get_job(job_id: int) -> dict[str, Any]:
+        ctx = get_ctx()
+        job = ctx.db.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        loops = ctx.db.get_review_loops(job_id)
+        staging_root = resolve_path(ctx.cfg.storage.staging_dir)
+        cv_text = ""
+        cl_text = ""
+        lint_info = None
+        if job.get("cv_path"):
+            p = ensure_within_dir(resolve_path(str(job["cv_path"])), staging_root)
+            if p.exists():
+                cv_text = read_docx_text(p)
+        if job.get("cover_letter_path"):
+            p = ensure_within_dir(resolve_path(str(job["cover_letter_path"])), staging_root)
+            if p.exists():
+                cl_text = read_docx_text(p)
+        if cv_text or cl_text:
+            lint_info = lint_document(cv_text + "\n" + cl_text, ctx.cfg.review_gate.banned_phrases)
+        master_path = resolve_master_cv_path(ctx.cfg)
+        master_facts = extract_master_cv_facts(master_path) if master_path.exists() else {"sections": {}}
+        return {
+            "job": job,
+            "review_loops": loops,
+            "cv_preview": cv_text,
+            "cover_letter_preview": cl_text,
+            "lint": lint_info,
+            "master_cv_sections": master_facts.get("sections", {}),
+        }
+
+    @app.post("/api/jobs/discover")
+    def api_discover(req: DiscoverRequest) -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            return run_discover(
+                cfg=ctx.cfg,
+                db=ctx.db,
+                router=ctx.router,
+                drive=ctx.drive,
+                portal=req.portal,
+                url=req.url,
+                jd_text=req.jd_text,
+                title=req.title,
+                company=req.company,
+                location=req.location,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/jobs/{job_id}/decision")
+    def api_decision(job_id: int, req: DecisionRequest) -> dict[str, Any]:
+        ctx = get_ctx()
+        job = ctx.db.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        mapping = {
+            "approve": "approved",
+            "hold": "hold",
+            "discard": "discarded",
+            "mark_applied": "applied",
+        }
+        new_status = mapping[req.action]
+        ctx.db.update_job_fields(job_id, status=new_status)
+        ctx.db.log_step_run("decision", "ok", f"Human action: {req.action} -> {new_status}", job_id=job_id)
+        return {"job_id": job_id, "status": new_status}
+
+    @app.post("/api/jobs/{job_id}/generate")
+    def api_generate(job_id: int, req: GenerateRequest | None = None) -> dict[str, Any]:
+        ctx = get_ctx()
+        if req and req.archetype:
+            ctx.db.update_job_fields(job_id, archetype=req.archetype)
+        try:
+            return run_generate(job_id=job_id, cfg=ctx.cfg, db=ctx.db, router=ctx.router)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/jobs/{job_id}/review")
+    def api_review(job_id: int, req: ReviewRequest | None = None) -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            return run_review(
+                job_id=job_id,
+                cfg=ctx.cfg,
+                db=ctx.db,
+                router=ctx.router,
+                auto_revise=req.auto_revise if req else True,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/jobs/{job_id}/sync")
+    def api_sync(job_id: int) -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            return run_sync(job_id=job_id, cfg=ctx.cfg, db=ctx.db, drive=ctx.drive)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/jobs/{job_id}/prefill")
+    def api_prefill(job_id: int) -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            return run_prefill(job_id=job_id, cfg=ctx.cfg, db=ctx.db, dry_run=ctx.cfg.app.dry_run)
+        except PermissionDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/pipeline/run-full")
+    def api_run_full(req: DiscoverRequest) -> dict[str, Any]:
+        ctx = get_ctx()
+        disc = run_discover(
+            cfg=ctx.cfg,
+            db=ctx.db,
+            router=ctx.router,
+            drive=ctx.drive,
+            portal=req.portal,
+            url=req.url,
+            jd_text=req.jd_text,
+            title=req.title,
+            company=req.company,
+            location=req.location,
+        )
+        jid = int(disc["job_id"])
+        ctx.db.update_job_fields(jid, status="approved")
+        gen = run_generate(job_id=jid, cfg=ctx.cfg, db=ctx.db, router=ctx.router)
+        rev = run_review(job_id=jid, cfg=ctx.cfg, db=ctx.db, router=ctx.router, auto_revise=True)
+        sync_res = None
+        if rev["passed"]:
+            sync_res = run_sync(job_id=jid, cfg=ctx.cfg, db=ctx.db, drive=ctx.drive)
+        return {"discover": disc, "generate": gen, "review": rev, "sync": sync_res}
+
+    @app.get("/api/config")
+    def api_get_config() -> dict[str, Any]:
+        ctx = get_ctx()
+        return redact_config_for_ui(ctx.cfg)
+
+    @app.put("/api/config/thresholds")
+    def api_update_thresholds(req: ConfigUpdateRequest) -> dict[str, Any]:
+        ctx = get_ctx()
+        cfg = ctx.cfg
+        if req.dry_run is not None:
+            cfg.app.dry_run = req.dry_run
+        if req.review_threshold is not None:
+            cfg.review_gate.review_threshold = req.review_threshold
+        if req.max_review_loops is not None:
+            cfg.review_gate.max_review_loops = req.max_review_loops
+        if req.ats_multi_req_collision is not None:
+            cfg.escalation.ats_multi_req_collision = req.ats_multi_req_collision
+        if req.borderline_fit_min is not None:
+            cfg.escalation.borderline_fit_min = req.borderline_fit_min
+        if req.borderline_fit_max is not None:
+            cfg.escalation.borderline_fit_max = req.borderline_fit_max
+        if req.review_score_below is not None:
+            cfg.escalation.review_score_below = req.review_score_below
+
+        target = config_path or DEFAULT_CONFIG_PATH
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+        return redact_config_for_ui(cfg)
+
+    @app.put("/api/credentials")
+    def api_save_credentials(req: PortalCredentialsRequest) -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            cred_path = save_portal_credentials(req.portal, req.email, req.password, ctx.cfg)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        # Never echo email or password back in HTTP response
+        return {
+            "status": "saved",
+            "portal": req.portal.strip().lower(),
+            "stored_in": cred_path.name,
+            "portal_credentials": check_portal_credentials_status(ctx.cfg),
+        }
+
+    @app.delete("/api/credentials/{portal_name}")
+    def api_delete_credentials(portal_name: str) -> dict[str, Any]:
+        ctx = get_ctx()
+        deleted = delete_portal_credentials(portal_name, ctx.cfg)
+        return {
+            "deleted": deleted,
+            "portal": portal_name,
+            "portal_credentials": check_portal_credentials_status(ctx.cfg),
+        }
+
+    @app.post("/api/portals")
+    def api_upsert_portal(req: PortalUpsertRequest) -> dict[str, Any]:
+        ctx = get_ctx()
+        cleaned_urls: list[str] = []
+        for u in req.search_urls:
+            u_stripped = u.strip()
+            if not u_stripped:
+                continue
+            try:
+                kind, _ = validate_scrape_target(u_stripped)
+                if kind != "http":
+                    raise ValueError("Portal search URLs must use public http:// or https://.")
+            except (ValueError, FileNotFoundError, PermissionError) as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid search URL '{u_stripped}': {exc}") from exc
+            cleaned_urls.append(u_stripped)
+
+        portal_slug = req.name.strip().lower().replace("-", "_").replace(" ", "_")
+        p_cfg = PortalConfig(
+            enabled=req.enabled,
+            driver=req.driver,
+            fallback_driver=req.fallback_driver,
+            auth_mode=req.auth_mode,
+            credentials_env_prefix=portal_slug.upper(),
+            ego_space=f"job-ops-{portal_slug}",
+            search_urls=cleaned_urls,
+            rate_limit_rpm=req.rate_limit_rpm,
+        )
+        try:
+            slug, updated_cfg = upsert_portal_config(portal_slug, p_cfg, ctx.cfg, config_path=config_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "status": "saved",
+            "portal": slug,
+            "config": redact_config_for_ui(updated_cfg),
+        }
+
+    @app.delete("/api/portals/{portal_name}")
+    def api_delete_portal(portal_name: str) -> dict[str, Any]:
+        ctx = get_ctx()
+        if portal_name == "direct_ats":
+            raise HTTPException(status_code=400, detail="Cannot delete core 'direct_ats' portal.")
+        deleted = delete_portal_config(portal_name, ctx.cfg, config_path=config_path)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Portal '{portal_name}' not found.")
+        return {
+            "deleted": True,
+            "portal": portal_name,
+            "config": redact_config_for_ui(ctx.cfg),
+        }
+
+    @app.get("/api/permissions")
+    def api_permissions() -> dict[str, Any]:
+        return {"matrix": get_permission_matrix()}
+
+    ui_dist = REPO_ROOT / "ui" / "dist"
+    if ui_dist.exists() and (ui_dist / "index.html").exists():
+        assets_dir = ui_dist / "assets"
+        if assets_dir.exists():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/{full_path:path}")
+        def serve_spa(full_path: str) -> Any:
+            if full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="Not found")
+            return FileResponse(str(ui_dist / "index.html"))
+    else:
+        @app.get("/")
+        def fallback_root() -> HTMLResponse:
+            return HTMLResponse(
+                "<html><body><h2>Agentic Job Ops API Running</h2>"
+                "<p>Build the frontend with <code>cd ui && npm install && npm run build</code>.</p>"
+                "</body></html>"
+            )
+
+    return app

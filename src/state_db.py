@@ -1,0 +1,489 @@
+"""SQLite local state, O(1) deduplication, review loop history, and token telemetry."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+
+def utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def today_date_str() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%d")
+
+
+def make_dedup_key(company: str, title: str, external_id: str = "", url: str = "") -> str:
+    """Compute canonical O(1) deduplication key."""
+    norm_company = " ".join(company.lower().strip().split())
+    norm_title = " ".join(title.lower().strip().split())
+    norm_ext = external_id.lower().strip()
+    if norm_ext:
+        raw = f"{norm_company}|{norm_ext}"
+    elif url.strip():
+        raw = f"{norm_company}|{norm_title}|{url.strip().lower().rstrip('/')}"
+    else:
+        raw = f"{norm_company}|{norm_title}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+class StateDB:
+    """SQLite persistence backing CLI, pipeline stages, and FastAPI dashboard."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dedup_key TEXT NOT NULL UNIQUE,
+                    external_id TEXT DEFAULT '',
+                    portal TEXT NOT NULL,
+                    url TEXT DEFAULT '',
+                    title TEXT NOT NULL,
+                    company TEXT NOT NULL,
+                    location TEXT DEFAULT '',
+                    work_mode TEXT DEFAULT 'Unknown',
+                    salary TEXT DEFAULT 'Undisclosed',
+                    posted_date TEXT DEFAULT '',
+                    jd_text TEXT DEFAULT '',
+                    jd_hash TEXT DEFAULT '',
+                    verification_status TEXT DEFAULT 'Active',
+                    fit_score REAL DEFAULT 0.0,
+                    fit_breakdown_json TEXT DEFAULT '{}',
+                    watchouts_json TEXT DEFAULT '[]',
+                    ats_collision_flag INTEGER DEFAULT 0,
+                    ats_notes TEXT DEFAULT '',
+                    verdict TEXT DEFAULT 'Hold',
+                    status TEXT DEFAULT 'discovered',
+                    archetype TEXT DEFAULT '',
+                    cv_path TEXT DEFAULT '',
+                    cover_letter_path TEXT DEFAULT '',
+                    audit_notes_path TEXT DEFAULT '',
+                    drive_folder_url TEXT DEFAULT '',
+                    drive_cv_url TEXT DEFAULT '',
+                    drive_cl_url TEXT DEFAULT '',
+                    tracker_synced INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_jobs_dedup ON jobs(dedup_key);
+                CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+                CREATE INDEX IF NOT EXISTS idx_jobs_company ON jobs(company);
+
+                CREATE TABLE IF NOT EXISTS review_loops (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                    loop_number INTEGER NOT NULL,
+                    score REAL NOT NULL,
+                    passed INTEGER NOT NULL,
+                    dimensions_json TEXT DEFAULT '{}',
+                    findings_json TEXT DEFAULT '[]',
+                    advisor_escalated INTEGER DEFAULT 0,
+                    advisor_notes TEXT DEFAULT '',
+                    audit_notes_md TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS step_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id INTEGER,
+                    step TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    summary TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS token_telemetry (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id INTEGER,
+                    step TEXT NOT NULL,
+                    tier TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    fallback_used INTEGER DEFAULT 0,
+                    fallback_from TEXT DEFAULT '',
+                    input_tokens INTEGER DEFAULT 0,
+                    output_tokens INTEGER DEFAULT 0,
+                    latency_ms INTEGER DEFAULT 0,
+                    status TEXT NOT NULL,
+                    error_reason TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+
+    def find_duplicate(
+        self, company: str, title: str, external_id: str = "", url: str = ""
+    ) -> dict[str, Any] | None:
+        key = make_dedup_key(company=company, title=title, external_id=external_id, url=url)
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE dedup_key = ?", (key,)).fetchone()
+            if row:
+                return dict(row)
+        return None
+
+    def upsert_job(self, payload: dict[str, Any]) -> tuple[int, bool]:
+        """Insert or update a job by dedup_key. Returns (job_id, is_new)."""
+        company = str(payload.get("company", "Unknown"))
+        title = str(payload.get("title", "Unknown Role"))
+        external_id = str(payload.get("external_id", ""))
+        url = str(payload.get("url", ""))
+        dedup_key = payload.get("dedup_key") or make_dedup_key(company, title, external_id, url)
+        jd_text = str(payload.get("jd_text", ""))
+        jd_hash = hashlib.sha256(jd_text.encode("utf-8")).hexdigest()[:16] if jd_text else ""
+        now = utc_now_iso()
+
+        with self._connect() as conn:
+            existing = conn.execute("SELECT id FROM jobs WHERE dedup_key = ?", (dedup_key,)).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE jobs SET
+                        verification_status = ?,
+                        fit_score = ?,
+                        fit_breakdown_json = ?,
+                        watchouts_json = ?,
+                        ats_collision_flag = ?,
+                        ats_notes = ?,
+                        verdict = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        payload.get("verification_status", "Active"),
+                        float(payload.get("fit_score", 0.0)),
+                        json.dumps(payload.get("fit_breakdown", {})),
+                        json.dumps(payload.get("watchouts", [])),
+                        int(bool(payload.get("ats_collision_flag", False))),
+                        str(payload.get("ats_notes", "")),
+                        payload.get("verdict", "Hold"),
+                        now,
+                        existing["id"],
+                    ),
+                )
+                return int(existing["id"]), False
+
+            cur = conn.execute(
+                """
+                INSERT INTO jobs (
+                    dedup_key, external_id, portal, url, title, company, location,
+                    work_mode, salary, posted_date, jd_text, jd_hash,
+                    verification_status, fit_score, fit_breakdown_json, watchouts_json,
+                    ats_collision_flag, ats_notes, verdict, status, archetype,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    dedup_key,
+                    external_id,
+                    str(payload.get("portal", "manual")),
+                    url,
+                    title,
+                    company,
+                    str(payload.get("location", "")),
+                    str(payload.get("work_mode", "Unknown")),
+                    str(payload.get("salary", "Undisclosed")),
+                    str(payload.get("posted_date", today_date_str())),
+                    jd_text,
+                    jd_hash,
+                    str(payload.get("verification_status", "Active")),
+                    float(payload.get("fit_score", 0.0)),
+                    json.dumps(payload.get("fit_breakdown", {})),
+                    json.dumps(payload.get("watchouts", [])),
+                    int(bool(payload.get("ats_collision_flag", False))),
+                    str(payload.get("ats_notes", "")),
+                    str(payload.get("verdict", "Hold")),
+                    str(payload.get("status", "discovered")),
+                    str(payload.get("archetype", "")),
+                    now,
+                    now,
+                ),
+            )
+            return int(cur.lastrowid), True
+
+    def count_company_active_reqs(self, company: str) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM jobs WHERE LOWER(company) = LOWER(?) AND status != 'discarded'",
+                (company.strip(),),
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def get_job(self, job_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            return self._hydrate_job(row) if row else None
+
+    def list_jobs(self, status: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM jobs WHERE status = ? ORDER BY id DESC LIMIT ?",
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+            return [self._hydrate_job(r) for r in rows]
+
+    def _hydrate_job(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["fit_breakdown"] = json.loads(d.pop("fit_breakdown_json", "{}") or "{}")
+        d["watchouts"] = json.loads(d.pop("watchouts_json", "[]") or "[]")
+        d["ats_collision_flag"] = bool(d.get("ats_collision_flag"))
+        d["tracker_synced"] = bool(d.get("tracker_synced"))
+        return d
+
+    def update_job_fields(self, job_id: int, **fields: Any) -> None:
+        if not fields:
+            return
+        fields["updated_at"] = utc_now_iso()
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        vals = list(fields.values()) + [job_id]
+        with self._connect() as conn:
+            conn.execute(f"UPDATE jobs SET {cols} WHERE id = ?", vals)
+
+    def add_review_loop(
+        self,
+        job_id: int,
+        loop_number: int,
+        score: float,
+        passed: bool,
+        dimensions: dict[str, Any],
+        findings: list[str],
+        advisor_escalated: bool = False,
+        advisor_notes: str = "",
+        audit_notes_md: str = "",
+    ) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO review_loops (
+                    job_id, loop_number, score, passed, dimensions_json,
+                    findings_json, advisor_escalated, advisor_notes, audit_notes_md, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    loop_number,
+                    score,
+                    int(passed),
+                    json.dumps(dimensions),
+                    json.dumps(findings),
+                    int(advisor_escalated),
+                    advisor_notes,
+                    audit_notes_md,
+                    utc_now_iso(),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def get_review_loops(self, job_id: int) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM review_loops WHERE job_id = ? ORDER BY loop_number ASC, id ASC",
+                (job_id,),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["dimensions"] = json.loads(d.pop("dimensions_json", "{}") or "{}")
+                d["findings"] = json.loads(d.pop("findings_json", "[]") or "[]")
+                d["passed"] = bool(d["passed"])
+                d["advisor_escalated"] = bool(d["advisor_escalated"])
+                out.append(d)
+            return out
+
+    def log_step_run(self, step: str, status: str, summary: str = "", job_id: int | None = None) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO step_runs (job_id, step, status, summary, created_at) VALUES (?, ?, ?, ?, ?)",
+                (job_id, step, status, summary, utc_now_iso()),
+            )
+
+    def log_telemetry(
+        self,
+        step: str,
+        tier: str,
+        provider: str,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        status: str,
+        fallback_used: bool = False,
+        fallback_from: str = "",
+        latency_ms: int = 0,
+        error_reason: str = "",
+        job_id: int | None = None,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO token_telemetry (
+                    job_id, step, tier, provider, model, fallback_used, fallback_from,
+                    input_tokens, output_tokens, latency_ms, status, error_reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    step,
+                    tier,
+                    provider,
+                    model,
+                    int(fallback_used),
+                    fallback_from,
+                    input_tokens,
+                    output_tokens,
+                    latency_ms,
+                    status,
+                    error_reason,
+                    utc_now_iso(),
+                ),
+            )
+
+    def get_telemetry_summary(self) -> dict[str, Any]:
+        today_prefix = today_date_str()
+        with self._connect() as conn:
+            totals = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS calls,
+                    COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                    COALESCE(SUM(fallback_used), 0) AS fallback_triggers
+                FROM token_telemetry
+                """
+            ).fetchone()
+            today_totals = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS calls,
+                    COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                    COALESCE(SUM(fallback_used), 0) AS fallback_triggers
+                FROM token_telemetry WHERE created_at LIKE ?
+                """,
+                (f"{today_prefix}%",),
+            ).fetchone()
+            by_step = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT step, tier,
+                        COUNT(*) AS calls,
+                        COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                        COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                        COALESCE(SUM(fallback_used), 0) AS fallback_triggers
+                    FROM token_telemetry GROUP BY step, tier ORDER BY step
+                    """
+                ).fetchall()
+            ]
+            recent = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM token_telemetry ORDER BY id DESC LIMIT 20"
+                ).fetchall()
+            ]
+            return {
+                "cumulative": dict(totals) if totals else {},
+                "today": dict(today_totals) if today_totals else {},
+                "by_step_tier": by_step,
+                "recent": recent,
+            }
+
+    def get_today_snapshot(self) -> dict[str, Any]:
+        today_prefix = today_date_str()
+        with self._connect() as conn:
+            discovered_today = conn.execute(
+                "SELECT COUNT(*) AS c FROM jobs WHERE created_at LIKE ?", (f"{today_prefix}%",)
+            ).fetchone()["c"]
+            pending_approvals = conn.execute(
+                "SELECT COUNT(*) AS c FROM jobs WHERE status = 'discovered' AND verdict LIKE 'Apply%'"
+            ).fetchone()["c"]
+            in_review = conn.execute(
+                "SELECT COUNT(*) AS c FROM jobs WHERE status IN ('drafted', 'review_failed')"
+            ).fetchone()["c"]
+            synced_today = conn.execute(
+                "SELECT COUNT(*) AS c FROM jobs WHERE tracker_synced = 1 AND updated_at LIKE ?",
+                (f"{today_prefix}%",),
+            ).fetchone()["c"]
+            ready_links = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT id, title, company, url, drive_folder_url, status, fit_score
+                    FROM jobs
+                    WHERE status IN ('ready_to_sync', 'synced', 'prefilled_awaiting_submit')
+                    ORDER BY id DESC LIMIT 10
+                    """
+                ).fetchall()
+            ]
+        return {
+            "date": today_prefix,
+            "discovered_today": discovered_today,
+            "pending_approvals": pending_approvals,
+            "in_recruiter_review": in_review,
+            "synced_today": synced_today,
+            "ready_to_apply_links": ready_links,
+        }
+
+    def get_funnel_metrics(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            all_jobs = [dict(r) for r in conn.execute("SELECT * FROM jobs").fetchall()]
+        total = len(all_jobs)
+        by_status = {
+            "discovered": 0,
+            "approved": 0,
+            "drafted": 0,
+            "review_failed": 0,
+            "ready_to_sync": 0,
+            "synced": 0,
+            "prefilled_awaiting_submit": 0,
+            "applied": 0,
+            "hold": 0,
+            "discarded": 0,
+        }
+        work_modes = {"Remote": 0, "Gurugram": 0, "Delhi": 0, "Noida": 0, "Other": 0}
+        channels: dict[str, int] = {}
+        for j in all_jobs:
+            st = j.get("status", "discovered")
+            by_status[st] = by_status.get(st, 0) + 1
+            wm = j.get("work_mode", "Other")
+            if wm in work_modes:
+                work_modes[wm] += 1
+            else:
+                work_modes["Other"] += 1
+            p = j.get("portal", "manual")
+            channels[p] = channels.get(p, 0) + 1
+
+        ready_to_apply = by_status["ready_to_sync"] + by_status["synced"] + by_status["prefilled_awaiting_submit"]
+        decision_pending = by_status["discovered"] + by_status["approved"] + by_status["drafted"] + by_status["review_failed"] + by_status["hold"]
+        return {
+            "total_surfaced": total,
+            "applied": by_status["applied"],
+            "ready_to_apply": ready_to_apply,
+            "decision_pending": decision_pending,
+            "discarded": by_status["discarded"],
+            "by_status": by_status,
+            "work_mode_split": work_modes,
+            "channel_yield": channels,
+        }
