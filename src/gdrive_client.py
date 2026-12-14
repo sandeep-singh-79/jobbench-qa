@@ -347,8 +347,9 @@ class GoogleDriveClient:
         for item in items:
             if item.get("name") == name and item.get("mimeType") == "application/vnd.google-apps.folder":
                 return str(item["id"])
-        created = self._run_cli(["gdrive", "mutate", "mkdir", name, "--parent", parent_id, "--json"])
-        data = json.loads(created)
+        cmd = ["gdrive", "mutate", "mkdir", name, "--parent", parent_id, "--json"]
+        created = self._run_cli(cmd)
+        data = self._parse_cli_json(created, cmd)
         return str(data["id"])
 
     def upload_application_artifacts(
@@ -380,21 +381,53 @@ class GoogleDriveClient:
 
         date_id = self.ensure_folder(root_id, date_folder)
         comp_id = self.ensure_folder(date_id, company_folder_name)
+        existing_by_name = {
+            str(item.get("name", "")): item
+            for item in self._ls_folder(comp_id)
+            if item.get("mimeType") != "application/vnd.google-apps.folder"
+        }
 
-        cv_res = json.loads(self._run_cli(["gdrive", "mutate", "upload", str(cv_path), "--parent", comp_id, "--json"]))
-        cl_res = json.loads(self._run_cli(["gdrive", "mutate", "upload", str(cover_letter_path), "--parent", comp_id, "--json"]))
+        cv_url = self._upload_or_update_file(comp_id, existing_by_name, cv_path)
+        cl_url = self._upload_or_update_file(comp_id, existing_by_name, cover_letter_path)
         audit_url = ""
         if audit_notes_path and audit_notes_path.exists():
-            audit_res = json.loads(
-                self._run_cli(["gdrive", "mutate", "upload", str(audit_notes_path), "--parent", comp_id, "--json"])
-            )
-            audit_url = audit_res.get("webViewLink", "")
+            audit_url = self._upload_or_update_file(comp_id, existing_by_name, audit_notes_path)
         return {
             "folder_url": f"https://drive.google.com/drive/folders/{comp_id}",
-            "cv_url": cv_res.get("webViewLink", f"https://drive.google.com/file/d/{cv_res.get('id', '')}/view"),
-            "cover_letter_url": cl_res.get("webViewLink", f"https://drive.google.com/file/d/{cl_res.get('id', '')}/view"),
+            "cv_url": cv_url,
+            "cover_letter_url": cl_url,
             "audit_notes_url": audit_url,
         }
+
+    def _parse_cli_json(self, out: str, cmd: list[str]) -> dict[str, Any]:
+        text = out.strip()
+        if not text:
+            raise RuntimeError(
+                f"Empty output from '{' '.join(cmd)}'. If running inside an agent sandbox wrapper, "
+                "run 'sync' via the sandboxed CLI with plugin write permission granted or start the server from your native terminal."
+            )
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {}
+
+    def _upload_or_update_file(
+        self,
+        comp_id: str,
+        existing_by_name: dict[str, dict[str, Any]],
+        local_path: Path,
+    ) -> str:
+        """Upload a file to Drive, reuse it when identical size already exists, or update in place."""
+        existing = existing_by_name.get(local_path.name)
+        if existing and existing.get("id"):
+            file_id = str(existing["id"])
+            if str(existing.get("size", "")) == str(local_path.stat().st_size):
+                return str(existing.get("webViewLink", f"https://drive.google.com/file/d/{file_id}/view"))
+            cmd = ["gdrive", "mutate", "update", file_id, str(local_path), "--json"]
+            res = self._parse_cli_json(self._run_cli(cmd), cmd)
+            return str(res.get("webViewLink", f"https://drive.google.com/file/d/{res.get('id', file_id)}/view"))
+
+        cmd = ["gdrive", "mutate", "upload", str(local_path), "--parent", comp_id, "--json"]
+        res = self._parse_cli_json(self._run_cli(cmd), cmd)
+        return str(res.get("webViewLink", f"https://drive.google.com/file/d/{res.get('id', '')}/view"))
 
     @staticmethod
     def _build_tracker_row(job: dict[str, Any], drive_folder_path: str) -> list[str]:

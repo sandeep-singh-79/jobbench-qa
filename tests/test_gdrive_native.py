@@ -316,3 +316,55 @@ def test_gdrive_run_cli_retries_rate_limit(tmp_path: Path, monkeypatch) -> None:
     assert out == '[{"id": "ok"}]'
     assert attempts["count"] == 3
     assert sleeps == [3.0, 6.0]
+
+
+def test_upload_application_artifacts_reuses_identical_and_updates_changed(tmp_path: Path, monkeypatch) -> None:
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.app.dry_run = False
+    monkeypatch.setenv("GDRIVE_APPLICATIONS_FOLDER_ID", "root-apps-id")
+
+    cv_path = tmp_path / "CV_NatWest.docx"
+    cl_path = tmp_path / "CL_NatWest.docx"
+    cv_path.write_bytes(b"identical-cv")
+    cl_path.write_bytes(b"updated-cover-letter")
+
+    cmds: list[list[str]] = []
+
+    def fake_run_cli(self, cmd: list[str]) -> str:
+        cmds.append(cmd)
+        if cmd[:3] == ["gdrive", "readonly", "ls"]:
+            target = cmd[3]
+            if target == "root-apps-id":
+                return json.dumps([{"id": "date-id", "name": "2026-12-14", "mimeType": "application/vnd.google-apps.folder"}])
+            if target == "date-id":
+                return json.dumps([{"id": "comp-id", "name": "NatWest_Group", "mimeType": "application/vnd.google-apps.folder"}])
+            if target == "comp-id":
+                return json.dumps(
+                    [
+                        {
+                            "id": "cv-existing-id",
+                            "name": "CV_NatWest.docx",
+                            "size": str(len(b"identical-cv")),
+                            "mimeType": "application/vnd.openxmlformats",
+                            "webViewLink": "https://drive.google.com/file/d/cv-existing-id/view",
+                        },
+                        {
+                            "id": "cl-existing-id",
+                            "name": "CL_NatWest.docx",
+                            "size": "1",
+                            "mimeType": "application/vnd.openxmlformats",
+                        },
+                    ]
+                )
+        if cmd[:3] == ["gdrive", "mutate", "update"]:
+            return json.dumps({"id": "cl-existing-id", "webViewLink": "https://drive.google.com/file/d/cl-existing-id/view"})
+        return "{}"
+
+    monkeypatch.setattr(GoogleDriveClient, "_run_cli", fake_run_cli)
+    drive = GoogleDriveClient(cfg, dry_run=False)
+    res = drive.upload_application_artifacts("NatWest_Group", cv_path, cl_path, date_str="2026-12-14")
+
+    assert res["cv_url"] == "https://drive.google.com/file/d/cv-existing-id/view"
+    assert res["cover_letter_url"] == "https://drive.google.com/file/d/cl-existing-id/view"
+    assert not any(c[:3] == ["gdrive", "mutate", "upload"] for c in cmds)
+    assert any(c[:4] == ["gdrive", "mutate", "update", "cl-existing-id"] for c in cmds)
