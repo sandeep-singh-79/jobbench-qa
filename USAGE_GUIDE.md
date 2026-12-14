@@ -76,7 +76,7 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
 ---
 
 ### Tab 2 — `Phase B1: CV & Cover Letter Studio`
-1. Select the approved job and verify or override its **Role Archetype** (`Test Architect / QA Modernization`, `QA Delivery Lead / Manager`, `AI & Quality Intelligence Architect`, `Senior / Principal SDET`, `Mobile/API QA Lead`).
+1. Use the searchable job autocomplete selector (by `#ID`, company, title, or status) and verify or override its **Role Archetype** (`Test Architect / QA Modernization`, `QA Delivery Lead / Manager`, `AI & Quality Intelligence Architect`, `Senior / Principal SDET`, `Mobile/API QA Lead`).
 2. When `google_drive.drive_native: true` is set, the system checks `modifiedTime` on Google Drive and fetches your latest `Master CV` automatically into `data/.drive_cache/` without manual downloads.
 3. Click **Generate / Regenerate in staging/** (or run CLI):
    ```bash

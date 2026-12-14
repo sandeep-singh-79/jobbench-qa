@@ -222,3 +222,30 @@ def test_fetch_live_jd_endpoint_updates_job_details(tmp_path: Path):
     assert body["jd_length"] > len("Short initial summary")
     detail = client.get(f"/api/jobs/{jid}").json()
     assert len(detail["job"]["jd_text"]) == body["jd_length"]
+
+
+def test_ego_lite_login_script_uses_list_task_spaces(tmp_path: Path, monkeypatch):
+    from src.config import load_config, save_portal_credentials
+    from src.scrapers.ego_lite import EgoLiteScraper
+
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.app.dry_run = False
+    cfg.storage.credentials_file = str(tmp_path / "creds.yaml")
+    cfg.storage.log_file = str(tmp_path / "events.jsonl")
+    save_portal_credentials("linkedin", "user@example.com", "secret-pw", cfg)
+
+    captured_scripts: list[str] = []
+
+    def fake_run(self, script: str) -> str:
+        captured_scripts.append(script)
+        return '__AUTH_TEST__{"outcome":"signed_in","finalUrl":"https://www.linkedin.com/feed/","detail":"ok"}__AUTH_END__'
+
+    monkeypatch.setattr(EgoLiteScraper, "is_available", staticmethod(lambda: True))
+    monkeypatch.setattr(EgoLiteScraper, "_run_ego_nodejs", fake_run)
+
+    res = EgoLiteScraper(cfg, dry_run=False).test_portal_login("linkedin")
+    assert res["ok"] is True
+    assert res["status"] == "signed_in"
+    assert len(captured_scripts) == 1
+    assert "listTaskSpaces()" in captured_scripts[0]
+    assert "findTaskSpace" not in captured_scripts[0]

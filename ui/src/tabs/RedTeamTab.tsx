@@ -1,6 +1,7 @@
 import React from "react";
 import { ShieldAlert, ShieldCheck } from "lucide-react";
 import { JobRecord, ReviewLoop } from "../api";
+import { JobAutocomplete } from "../components/JobAutocomplete";
 
 interface Props {
   jobs: JobRecord[];
@@ -24,20 +25,12 @@ export const RedTeamTab: React.FC<Props> = ({
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-slate-900/60 p-4">
-        <select
-          value={selectedJobId ?? ""}
-          onChange={(e) => onSelectJobId(Number(e.target.value))}
-          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-        >
-          <option value="" disabled>
-            Select staged job...
-          </option>
-          {jobs.map((j) => (
-            <option key={j.id} value={j.id}>
-              #{j.id} — {j.company} ({j.title}) [{j.status}]
-            </option>
-          ))}
-        </select>
+        <JobAutocomplete
+          jobs={jobs}
+          selectedJobId={selectedJobId}
+          onSelectJobId={onSelectJobId}
+          placeholder="Search job by company, title, #ID, or status..."
+        />
         <button
           onClick={() => selectedJobId && onReview(selectedJobId)}
           disabled={busy || !selectedJobId}
