@@ -970,8 +970,12 @@ def run_review(
             run_fetch_drive_docs(job_id=job_id, cfg=cfg, db=db, drive=drive)
             job = db.get_job(job_id) or job
             fetched_from_drive = True
-        except (FileNotFoundError, RuntimeError, OSError):
+        except FileNotFoundError:
             pass
+        except (RuntimeError, OSError) as exc:
+            raise RuntimeError(
+                f"Google Drive lookup failed while checking staged docs for job {job_id}: {exc}"
+            ) from exc
     if not job.get("cv_path") or not job.get("cover_letter_path"):
         raise ValueError(
             f"Job {job_id} has no staged CV/Cover Letter locally or in Google Drive. Run generate first."
