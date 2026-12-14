@@ -42,11 +42,12 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
 
 ## 2. Daily Job Operations Workflow (Web UI & CLI)
 
-### Tab 0 — `Dashboard & Today`
-- **Today's Snapshot:** Tracks roles discovered today, pending human approvals, drafts currently in recruiter review, and jobs synced to Drive/Sheets today.
+### Tab 0 — `Dashboard & Today` & Live Pipeline Strip
+- **Live Pipeline Stage Bar (All Tabs):** Whenever any phase or **Run Full Pipeline** runs, a live progress strip under the top navigation shows the active stage (`Phase A: Discover` → `Approval` → `Phase B1: CV Studio` → `Phase B2: Red-Team` → `Phase C1: Drive & Sheets` → `Phase C2: Prefill`) with a real-time spinner and status badge across whichever tab you are viewing.
+- **Today's Snapshot & Activity Trail:** Tracks roles discovered today, pending human approvals, drafts currently in recruiter review, jobs synced today, and a live **Recent Stage Activity Trail** backed by `GET /api/activity`.
 - **Pipeline Funnel & Analytics:** Shows `Applied`, `Ready to Apply`, `Decision Pending`, `Discarded`, work-mode split (`Remote`, `Gurugram`, `Delhi`, `Noida`), and channel yield.
 - **Provider Health & Token Telemetry:** Displays live provider readiness and token burn broken down by step and tier (`worker` vs. `advisor`).
-- **Quick-Run Controls:** Trigger **Run Phase A Discovery** or **Run Full Pipeline (Sample)** in one click.
+- **Quick-Run Controls:** Trigger **Run Phase A Discovery** or **Run Full Pipeline (Sample)** with live per-stage progression.
 
 ---
 
@@ -71,11 +72,12 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
 
 ### Tab 2 — `Phase B1: CV & Cover Letter Studio`
 1. Select the approved job and verify or override its **Role Archetype** (`Test Architect / QA Modernization`, `QA Delivery Lead / Manager`, `AI & Quality Intelligence Architect`, `Senior / Principal SDET`, `Mobile/API QA Lead`).
-2. Click **Generate / Regenerate in staging/** (or run CLI):
+2. When `google_drive.drive_native: true` is set, the system checks `modifiedTime` on Google Drive and fetches your latest `Master CV` automatically into `data/.drive_cache/` without manual downloads.
+3. Click **Generate / Regenerate in staging/** (or run CLI):
    ```bash
    .venv/bin/python -m src.cli generate --job-id 1
    ```
-3. Inspect:
+4. Inspect:
    - **Zero-Fabrication & Anti-Contamination Linter:** Confirms zero banned AI clichés (`results-driven`, `dynamic`, `passionate about`, `tapestry`, `testament to`, `synergy`, `delve`) and zero leftover company/req artifacts.
    - **Staged Preview:** View the generated CV and Cover Letter text stored inside `staging/<YYYY-MM-DD>/<Company_Name>/`.
 
@@ -86,23 +88,27 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
    ```bash
    .venv/bin/python -m src.cli review --job-id 1
    ```
-2. **How the Loop Works:**
+2. **How the Loop & Auto-Sync Work:**
    - The strictly read-only `recruiter-redteam-review` audits the staged `.docx` files against the JD and Master CV.
-   - **Score `>= 7.0`:** Passes immediately (`status: ready_to_sync`).
+   - **Score `>= 7.0`:** Passes immediately (`status: ready_to_sync`). When `auto_sync_on_pass: true` is set, it **automatically** triggers Phase C1 to upload CV `.docx`, Cover Letter `.docx`, and `Recruiter_Audit_Notes.md` to Google Drive and update both Google Sheets (`status: synced`).
    - **Loop 1 `< 7.0`:** Escalates a compact packet to `frontier-advisor`, writes `Recruiter_Audit_Notes.md`, and automatically hands back to `cv-coverletter-builder` for **Loop 2** revision (capped at `max_review_loops: 2`).
    - If Loop 2 still scores `< 7.0`, automatic looping stops (`review_failed`) for manual intervention.
 
 ---
 
 ### Tab 4 — `Phase C: Drive Sync & Portal Prefill`
-1. **Sync to Google Drive & Sheets:**
-   - Click **Sync Drive & Sheets** (or run `.venv/bin/python -m src.cli sync --job-id 1`).
-   - Uploads the approved `.docx` CV and Cover Letter to `job_applications/<YYYY-MM-DD>/<Company_Name>/` and appends a targeted row to `Job Application Tracker - 2026` (`Job Applications!B22:I200`) without touching charts.
+1. **Dual-Workbook Google Drive & Sheets Sync:**
+   - Auto-runs after a `>= 7.0` Red-Team pass (or trigger manually with **Sync Drive & Sheets** / `.venv/bin/python -m src.cli sync --job-id 1`).
+   - Uploads CV `.docx`, Cover Letter `.docx`, and `Recruiter_Audit_Notes.md` to `job_applications/<YYYY-MM-DD>/<Company_Name>/` in Google Drive.
+   - Upserts the row in **`Job Application Tracker - 2026`** (`Job Applications!B22:I250`) by `(Job Title, Company)`.
+   - When `sync_reports_workbook: true` is enabled, also updates **`QA Leadership Job Reports - 2026`**:
+     - Mirrors the matching row into **`Tracker Sync!A1:H250`**.
+     - Ensures today's daily tab (`Dec 14, 2026`, copying headers from `Report Template` if new) exists and upserts columns `A:H` while preserving the live `INDEX/FILTER` lookup formula in Column `I` and keeping all `Dashboard` charts intact.
 2. **Launch `ego-lite` Prefill Helper:**
    - Click **Launch ego-lite Prefill (Pause Before Submit)** (or run `.venv/bin/python -m src.cli prefill --job-id 1`).
    - Opens an isolated `ego-browser` TaskSpace, navigates to the application URL, attaches your staged `.docx` CV if a file input exists, and hands control off to you **before** clicking `Submit` (`allow_submit: false` is hard-blocked).
 3. **Confirm Submission:**
-   - After manually clicking Submit on the portal, click **Confirm Submitted (Mark Applied)** to update SQLite funnel metrics.
+   - After manually clicking Submit on the portal, click **Confirm Submitted (Mark Applied)** to update SQLite funnel metrics and automatically update the status to `Applied` in both `Job Application Tracker - 2026` and `QA Leadership Job Reports - 2026`.
 
 ---
 

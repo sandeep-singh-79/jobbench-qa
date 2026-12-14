@@ -21,6 +21,14 @@ def format_report_tab_name(date_str: str | None = None) -> str:
     return f"{dt.strftime('%b')} {dt.day}, {dt.year}"
 
 
+def sanitize_sheet_cell(value: Any) -> str:
+    """Prevent spreadsheet formula injection on untrusted scraped job fields."""
+    text = str(value).replace("\r", " ").replace("\n", " ").strip()
+    if text.startswith(("=", "+", "-", "@", "\t")):
+        return "'" + text
+    return text
+
+
 class GoogleDriveClient:
     """Thin adapter around gdrive / gsheets CLIs with Drive-native fetch & safe --dry-run."""
 
@@ -212,13 +220,13 @@ class GoogleDriveClient:
         raw_status = str(job.get("status", "ready_to_sync"))
         app_status = status_map.get(raw_status, raw_status)
         return [
-            str(job.get("title", "")),
-            str(job.get("company", "")),
-            f"{job.get('location', '')} ({job.get('work_mode', '')})".strip(),
-            f"{job.get('portal', '')} ({job.get('url', '')})".strip(),
-            app_status,
+            sanitize_sheet_cell(job.get("title", "")),
+            sanitize_sheet_cell(job.get("company", "")),
+            sanitize_sheet_cell(f"{job.get('location', '')} ({job.get('work_mode', '')})"),
+            sanitize_sheet_cell(f"{job.get('portal', '')} ({job.get('url', '')})"),
+            sanitize_sheet_cell(app_status),
             format_report_tab_name(today_date_str()),
-            f"Fit {job.get('fit_score', 0)}/10 | {drive_folder_path}",
+            sanitize_sheet_cell(f"Fit {job.get('fit_score', 0)}/10 | {drive_folder_path}"),
             "Submit application with tailored CV & Cover Letter." if app_status != "Applied" else "Application submitted; monitor for screening callback.",
         ]
 
@@ -310,14 +318,16 @@ class GoogleDriveClient:
         tracker_row = self._build_tracker_row(job, drive_folder_path)
         tab_name = format_report_tab_name(today_date_str())
         daily_cols_ah = [
-            str(job.get("company", "")),
-            str(job.get("title", "")),
-            f"{job.get('location', '')} ({job.get('work_mode', '')})".strip(),
-            str(job.get("portal", "")),
-            str(job.get("salary", "Undisclosed")),
-            str(job.get("posted_date", today_date_str())),
-            str(job.get("url", "")),
-            f"{job.get('verification_status', 'Active')} — Fit {job.get('fit_score', 0)}/10 | {drive_folder_path}",
+            sanitize_sheet_cell(job.get("company", "")),
+            sanitize_sheet_cell(job.get("title", "")),
+            sanitize_sheet_cell(f"{job.get('location', '')} ({job.get('work_mode', '')})"),
+            sanitize_sheet_cell(job.get("portal", "")),
+            sanitize_sheet_cell(job.get("salary", "Undisclosed")),
+            sanitize_sheet_cell(job.get("posted_date", today_date_str())),
+            sanitize_sheet_cell(job.get("url", "")),
+            sanitize_sheet_cell(
+                f"{job.get('verification_status', 'Active')} — Fit {job.get('fit_score', 0)}/10 | {drive_folder_path}"
+            ),
         ]
 
         if self.dry_run:

@@ -320,6 +320,21 @@ class StateDB:
                 (job_id, step, status, summary, utc_now_iso()),
             )
 
+    def get_recent_step_runs(self, limit: int = 12) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.id, s.job_id, s.step, s.status, s.summary, s.created_at,
+                       j.company, j.title
+                FROM step_runs s
+                LEFT JOIN jobs j ON j.id = s.job_id
+                ORDER BY s.id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def log_telemetry(
         self,
         step: str,

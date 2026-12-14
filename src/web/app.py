@@ -121,6 +121,12 @@ def create_app(
         ctx = get_ctx()
         return {"jobs": ctx.db.list_jobs(status=status)}
 
+    @app.get("/api/activity")
+    def api_activity(limit: int = 12) -> dict[str, Any]:
+        ctx = get_ctx()
+        safe_limit = max(1, min(limit, 50))
+        return {"step_runs": ctx.db.get_recent_step_runs(limit=safe_limit)}
+
     @app.get("/api/jobs/{job_id}")
     def api_get_job(job_id: int) -> dict[str, Any]:
         ctx = get_ctx()

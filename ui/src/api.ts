@@ -44,6 +44,17 @@ export interface ReviewLoop {
   created_at: string;
 }
 
+export interface StepRunRecord {
+  id: number;
+  job_id: number | null;
+  step: string;
+  status: string;
+  summary: string;
+  created_at: string;
+  company: string | null;
+  title: string | null;
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     headers: { "Content-Type": "application/json" },
@@ -58,6 +69,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getDashboard: () => req<any>("/api/dashboard"),
+  getActivity: (limit = 10) => req<{ step_runs: StepRunRecord[] }>(`/api/activity?limit=${limit}`),
   getJobs: (status?: string) => req<{ jobs: JobRecord[] }>(status ? `/api/jobs?status=${status}` : "/api/jobs"),
   getJobDetail: (id: number) => req<any>(`/api/jobs/${id}`),
   discover: (payload: Record<string, unknown>) =>

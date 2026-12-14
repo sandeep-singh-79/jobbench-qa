@@ -63,6 +63,9 @@ def test_web_api_full_stage_flow(tmp_path: Path, monkeypatch):
     assert dash["funnel"]["total_surfaced"] == 1
     assert "setup_checklist" in dash
 
+    act = client.get("/api/activity").json()
+    assert len(act["step_runs"]) >= 1
+
 
 def test_in_app_credentials_and_dynamic_portals(tmp_path: Path):
     cfg_copy = tmp_path / "config.yaml"

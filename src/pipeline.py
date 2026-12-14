@@ -107,6 +107,8 @@ def run_discover(
 ) -> dict[str, Any]:
     """Phase A: Scrape or ingest JD, deduplicate O(1), evaluate fitment, and escalate if triggered."""
     assert_permitted("job-discovery-triage", "sqlite_read")
+    if cfg.google_drive.drive_native and not drive.dry_run:
+        drive.fetch_master_prompt()
     scraped: ScrapedJob | None = None
 
     if url and not jd_text:
@@ -503,7 +505,11 @@ def run_review(
     )
     auto_sync_res = None
     if final["passed"] and drive is not None and cfg.google_drive.auto_sync_on_pass:
-        auto_sync_res = run_sync(job_id=job_id, cfg=cfg, db=db, drive=drive)
+        try:
+            auto_sync_res = run_sync(job_id=job_id, cfg=cfg, db=db, drive=drive)
+        except (RuntimeError, OSError, ValueError) as exc:
+            db.log_step_run("sync", "error", f"Auto-sync deferred: {exc}", job_id=job_id)
+            auto_sync_res = {"synced": False, "error": str(exc)}
 
     return {
         "job_id": job_id,

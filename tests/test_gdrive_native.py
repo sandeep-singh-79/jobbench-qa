@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from src.config import EXAMPLE_CONFIG_PATH, REPO_ROOT, load_config
-from src.gdrive_client import GoogleDriveClient, format_report_tab_name
+from src.gdrive_client import GoogleDriveClient, format_report_tab_name, sanitize_sheet_cell
 from src.llm_router import LLMRouter
 from src.pipeline import run_generate, run_review, run_sync
 from src.state_db import StateDB
@@ -15,6 +15,14 @@ from src.state_db import StateDB
 def test_format_report_tab_name():
     assert format_report_tab_name("2026-12-14") == "Dec 14, 2026"
     assert format_report_tab_name("2026-12-04") == "Dec 4, 2026"
+
+
+def test_sanitize_sheet_cell_blocks_formula_injection():
+    assert sanitize_sheet_cell("=IMPORTXML(\"http://evil\", \"//a\")").startswith("'=")
+    assert sanitize_sheet_cell("+1+1").startswith("'+")
+    assert sanitize_sheet_cell("-cmd|'/C calc'!A0").startswith("'-")
+    assert sanitize_sheet_cell("@SUM(A1:A2)").startswith("'@")
+    assert sanitize_sheet_cell("Principal Test Architect") == "Principal Test Architect"
 
 
 def test_drive_native_fetch_uses_mtime_cache(tmp_path: Path, monkeypatch):

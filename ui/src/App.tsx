@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { api, JobRecord } from "./api";
+import { AlertCircle, CheckCircle2, Circle, Loader2 } from "lucide-react";
+import { api, JobRecord, StepRunRecord } from "./api";
 import { DashboardTab } from "./tabs/DashboardTab";
 import { DiscoveryTab } from "./tabs/DiscoveryTab";
 import { CvStudioTab } from "./tabs/CvStudioTab";
@@ -16,6 +17,27 @@ const TABS = [
   "Config & Permissions",
 ];
 
+type StageKey = "discover" | "approve" | "generate" | "review" | "sync" | "prefill";
+type StageStatus = "idle" | "running" | "done" | "error";
+
+const STAGE_LABELS: { key: StageKey; label: string }[] = [
+  { key: "discover", label: "Phase A: Discover" },
+  { key: "approve", label: "Approval" },
+  { key: "generate", label: "Phase B1: CV Studio" },
+  { key: "review", label: "Phase B2: Red-Team" },
+  { key: "sync", label: "Phase C1: Drive & Sheets" },
+  { key: "prefill", label: "Phase C2: Prefill" },
+];
+
+const INITIAL_STAGES: Record<StageKey, StageStatus> = {
+  discover: "idle",
+  approve: "idle",
+  generate: "idle",
+  review: "idle",
+  sync: "idle",
+  prefill: "idle",
+};
+
 export default function App() {
   const [activeTab, setActiveTab] = useState(0);
   const [dashboard, setDashboard] = useState<any>(null);
@@ -25,20 +47,25 @@ export default function App() {
   const [config, setConfig] = useState<any>(null);
   const [permissions, setPermissions] = useState<any[]>([]);
   const [prefillResult, setPrefillResult] = useState<any>(null);
+  const [activity, setActivity] = useState<StepRunRecord[]>([]);
+  const [stages, setStages] = useState<Record<StageKey, StageStatus>>(INITIAL_STAGES);
+  const [activeStageMsg, setActiveStageMsg] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<string>("");
 
   const loadAll = useCallback(async () => {
-    const [d, j, c, p] = await Promise.all([
+    const [d, j, c, p, act] = await Promise.all([
       api.getDashboard(),
       api.getJobs(),
       api.getConfig(),
       api.getPermissions(),
+      api.getActivity(8),
     ]);
     setDashboard(d);
     setJobs(j.jobs);
     setConfig(c);
     setPermissions(p.matrix);
+    setActivity(act.step_runs || []);
     if (j.jobs.length > 0 && selectedJobId === null) {
       setSelectedJobId(j.jobs[0].id);
     }
@@ -49,28 +76,121 @@ export default function App() {
   }, [loadAll]);
 
   useEffect(() => {
+    if (!busy) return;
+    const timer = window.setInterval(() => {
+      api.getActivity(8).then((res) => setActivity(res.step_runs || [])).catch(() => {});
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [busy]);
+
+  useEffect(() => {
     if (selectedJobId !== null) {
       api.getJobDetail(selectedJobId).then(setJobDetail).catch(() => {});
     }
   }, [selectedJobId]);
 
-  const runAction = async (fn: () => Promise<void>, label: string) => {
+  const setStage = (key: StageKey, status: StageStatus) => {
+    setStages((prev) => ({ ...prev, [key]: status }));
+  };
+
+  const runAction = async (
+    fn: () => Promise<void>,
+    label: string,
+    stageKey?: StageKey,
+    resetAllStages = false
+  ) => {
     setBusy(true);
     setToast("");
+    if (resetAllStages) {
+      setStages(INITIAL_STAGES);
+    }
+    if (stageKey) {
+      setStage(stageKey, "running");
+      setActiveStageMsg(`Running ${STAGE_LABELS.find((s) => s.key === stageKey)?.label || stageKey}...`);
+    }
     try {
       await fn();
+      if (stageKey) {
+        setStage(stageKey, "done");
+      }
       await loadAll();
       if (selectedJobId !== null) {
         const detail = await api.getJobDetail(selectedJobId);
         setJobDetail(detail);
       }
+      setActiveStageMsg("");
       setToast(label);
     } catch (err: any) {
+      if (stageKey) {
+        setStage(stageKey, "error");
+      }
+      setActiveStageMsg("");
       setToast(`Error: ${err.message || err}`);
     } finally {
       setBusy(false);
     }
   };
+
+  const runFullWithLiveStages = async (payload: Record<string, unknown>) => {
+    setBusy(true);
+    setToast("");
+    setStages({ ...INITIAL_STAGES, discover: "running" });
+    setActiveStageMsg("Phase A: Scraping, deduplicating & scoring...");
+    let currentKey: StageKey = "discover";
+    try {
+      const disc = await api.discover(payload);
+      const jid = Number(disc.job_id);
+      setSelectedJobId(jid);
+      setStage("discover", "done");
+
+      currentKey = "approve";
+      setStage("approve", "running");
+      setActiveStageMsg(`Approving job #${jid} for Phase B prep...`);
+      await api.decision(jid, "approve");
+      setStage("approve", "done");
+
+      currentKey = "generate";
+      setStage("generate", "running");
+      setActiveStageMsg("Phase B1: Building tailored .docx CV & Cover Letter...");
+      await api.generate(jid);
+      setStage("generate", "done");
+
+      currentKey = "review";
+      setStage("review", "running");
+      setActiveStageMsg("Phase B2: Running read-only Recruiter Red-Team Gate...");
+      const rev = await api.review(jid, true);
+      setStage("review", rev.passed ? "done" : "error");
+
+      if (rev.passed) {
+        currentKey = "sync";
+        setStage("sync", "running");
+        setActiveStageMsg("Phase C1: Syncing to Drive, Tracker & QA Reports...");
+        if (!rev.auto_sync) {
+          await api.sync(jid);
+        }
+        setStage("sync", "done");
+      }
+
+      await loadAll();
+      const detail = await api.getJobDetail(jid);
+      setJobDetail(detail);
+      setActiveStageMsg("");
+      setToast(
+        rev.passed
+          ? `Full pipeline complete for job #${jid} (Red-Team ${rev.final_score}/10, synced).`
+          : `Pipeline paused after Red-Team (${rev.final_score}/10 < threshold).`
+      );
+    } catch (err: any) {
+      setStage(currentKey, "error");
+      setActiveStageMsg("");
+      setToast(`Error: ${err.message || err}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const showStageBar =
+    busy || Object.values(stages).some((st) => st !== "idle");
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
@@ -82,12 +202,21 @@ export default function App() {
               Cross-CLI Pipeline Console • Worker + Frontier Advisor • Least-Privilege Enforced
             </p>
           </div>
-          {toast && (
-            <div className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200">
-              {toast}
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {activeStageMsg && (
+              <div className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-950/70 px-3 py-1.5 text-xs text-indigo-200">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                {activeStageMsg}
+              </div>
+            )}
+            {toast && (
+              <div className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200">
+                {toast}
+              </div>
+            )}
+          </div>
         </div>
+
         <nav className="mx-auto flex max-w-7xl gap-1 overflow-x-auto px-6">
           {TABS.map((label, idx) => (
             <button
@@ -103,31 +232,93 @@ export default function App() {
             </button>
           ))}
         </nav>
+
+        {/* Live Stage Progress Strip visible across all tabs */}
+        {showStageBar && (
+          <div className="border-t border-slate-800/80 bg-slate-950/80">
+            <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-2 px-6 py-2 text-[11px]">
+              <span className="font-semibold text-slate-400 mr-1">Live Pipeline:</span>
+              {STAGE_LABELS.map((item) => {
+                const st = stages[item.key];
+                return (
+                  <span
+                    key={item.key}
+                    className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium ${
+                      st === "running"
+                        ? "bg-indigo-950 text-indigo-300 ring-1 ring-indigo-500/50"
+                        : st === "done"
+                          ? "bg-emerald-950/80 text-emerald-300"
+                          : st === "error"
+                            ? "bg-rose-950 text-rose-300"
+                            : "bg-slate-900 text-slate-500"
+                    }`}
+                  >
+                    {st === "running" && <Loader2 className="h-3 w-3 animate-spin" />}
+                    {st === "done" && <CheckCircle2 className="h-3 w-3" />}
+                    {st === "error" && <AlertCircle className="h-3 w-3" />}
+                    {st === "idle" && <Circle className="h-2.5 w-2.5" />}
+                    {item.label}
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </header>
 
-      <main className="mx-auto max-w-7xl p-6">
+      <main className="mx-auto max-w-7xl p-6 space-y-6">
         {activeTab === 0 && (
-          <DashboardTab
-            dashboard={dashboard}
-            busy={busy}
-            onRefresh={() => runAction(async () => {}, "Dashboard refreshed.")}
-            onRunQuickSample={() =>
-              runAction(async () => {
-                const res = await api.discover({ portal: "direct_ats" });
-                setSelectedJobId(res.job_id);
-              }, "Phase A Discovery completed.")
-            }
-            onRunFullSample={() =>
-              runAction(async () => {
-                const res = await api.runFull({ portal: "direct_ats" });
-                setSelectedJobId(res.discover.job_id);
-              }, "Full pipeline completed.")
-            }
-            onNavigateTab={(tab, jid) => {
-              if (jid !== undefined) setSelectedJobId(jid);
-              setActiveTab(tab);
-            }}
-          />
+          <>
+            <DashboardTab
+              dashboard={dashboard}
+              busy={busy}
+              onRefresh={() => runAction(async () => {}, "Dashboard refreshed.")}
+              onRunQuickSample={() =>
+                runAction(
+                  async () => {
+                    const res = await api.discover({ portal: "direct_ats" });
+                    setSelectedJobId(res.job_id);
+                  },
+                  "Phase A Discovery completed.",
+                  "discover",
+                  true
+                )
+              }
+              onRunFullSample={() => runFullWithLiveStages({ portal: "direct_ats" })}
+              onNavigateTab={(tab, jid) => {
+                if (jid !== undefined) setSelectedJobId(jid);
+                setActiveTab(tab);
+              }}
+            />
+            {activity.length > 0 && (
+              <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 text-xs">
+                <div className="mb-2 font-semibold text-white">Recent Stage Activity Trail</div>
+                <div className="space-y-1">
+                  {activity.map((act) => (
+                    <div
+                      key={act.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded bg-slate-950/60 px-3 py-1.5"
+                    >
+                      <div>
+                        <span className="font-mono font-semibold text-indigo-300">{act.step}</span>
+                        <span className="ml-2 text-slate-300">
+                          {act.company ? `${act.company} — ` : ""}
+                          {act.summary}
+                        </span>
+                      </div>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                          act.status === "ok" ? "bg-emerald-950 text-emerald-300" : "bg-amber-950 text-amber-300"
+                        }`}
+                      >
+                        {act.status}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </>
         )}
 
         {activeTab === 1 && (
@@ -136,15 +327,24 @@ export default function App() {
             portals={config?.portals || {}}
             busy={busy}
             onDiscover={(payload) =>
-              runAction(async () => {
-                const res = await api.discover(payload);
-                setSelectedJobId(res.job_id);
-              }, "Phase A Discovery completed.")
+              runAction(
+                async () => {
+                  const res = await api.discover(payload);
+                  setSelectedJobId(res.job_id);
+                },
+                "Phase A Discovery completed.",
+                "discover",
+                true
+              )
             }
             onDecision={(id, action) =>
-              runAction(async () => {
-                await api.decision(id, action);
-              }, `Job #${id} marked ${action}.`)
+              runAction(
+                async () => {
+                  await api.decision(id, action);
+                },
+                `Job #${id} marked ${action}.`,
+                action === "approve" ? "approve" : undefined
+              )
             }
             onSelectJob={(id, tab) => {
               setSelectedJobId(id);
@@ -162,9 +362,13 @@ export default function App() {
             onSelectJobId={setSelectedJobId}
             busy={busy}
             onGenerate={(id, arch) =>
-              runAction(async () => {
-                await api.generate(id, arch);
-              }, `Generated staged .docx artifacts for job #${id}.`)
+              runAction(
+                async () => {
+                  await api.generate(id, arch);
+                },
+                `Generated staged .docx artifacts for job #${id}.`,
+                "generate"
+              )
             }
           />
         )}
@@ -177,9 +381,16 @@ export default function App() {
             onSelectJobId={setSelectedJobId}
             busy={busy}
             onReview={(id) =>
-              runAction(async () => {
-                await api.review(id, true);
-              }, `Recruiter Red-Team Gate completed for job #${id}.`)
+              runAction(
+                async () => {
+                  const res = await api.review(id, true);
+                  if (res.auto_sync) {
+                    setStage("sync", "done");
+                  }
+                },
+                `Recruiter Red-Team Gate completed for job #${id}.`,
+                "review"
+              )
             }
           />
         )}
@@ -192,20 +403,32 @@ export default function App() {
             prefillResult={prefillResult}
             busy={busy}
             onSync={(id) =>
-              runAction(async () => {
-                await api.sync(id);
-              }, `Synced job #${id} to Google Drive & Tracker.`)
+              runAction(
+                async () => {
+                  await api.sync(id);
+                },
+                `Synced job #${id} to Google Drive, Tracker & QA Reports.`,
+                "sync"
+              )
             }
             onPrefill={(id) =>
-              runAction(async () => {
-                const res = await api.prefill(id);
-                setPrefillResult(res);
-              }, `Prefill ready for job #${id} (paused before Submit).`)
+              runAction(
+                async () => {
+                  const res = await api.prefill(id);
+                  setPrefillResult(res);
+                },
+                `Prefill ready for job #${id} (paused before Submit).`,
+                "prefill"
+              )
             }
             onMarkApplied={(id) =>
-              runAction(async () => {
-                await api.decision(id, "mark_applied");
-              }, `Job #${id} marked Applied.`)
+              runAction(
+                async () => {
+                  await api.decision(id, "mark_applied");
+                },
+                `Job #${id} marked Applied & synced to Google Sheets.`,
+                "sync"
+              )
             }
           />
         )}
