@@ -63,7 +63,8 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
      .venv/bin/python -m src.cli discover --jd-file examples/sample_jd.md --company "Acme" --title "Test Architect"
      ```
 2. **Review the Scorecard & Guardrails:**
-   - Filter discovered jobs by status or search keyword (`Title`, `Company`, `Stack`).
+   - Default listing order places **Expiring Soon** jobs (earliest upcoming `Closing Date` / `Apply by`) at the top, followed by remaining roles ordered by **latest discovery date**.
+   - Filter discovered jobs by **Search Keyword**, **Portal / Channel**, **Company**, **Location / Work Mode**, **Expiry / Apply-By Window**, **Status**, **Min Fit Score**, **Discovery Date**, or quick toggles (**Open / Actionable Only**, **Direct URL Only**, **ATS Collision Flagged**).
    - Click any **Job Title** (or **View Details / JD**) to expand its full stored job description, `Location`, `Salary`, `Posted Date`, `Fit Breakdown`, **Open Portal Posting** link, or click **Fetch Live JD** (`POST /api/jobs/{id}/fetch-jd`) to pull the latest live description from the portal URL.
    - Checks O(1) SQLite deduplication and `Job Application Tracker - 2026`.
    - Scores `/10` with Location Hierarchy weighting (`Remote > Gurugram > Delhi > Noida`).

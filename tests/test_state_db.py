@@ -138,3 +138,71 @@ def test_snapshot_separates_total_identified_from_identified_today(tmp_path: Pat
     assert snap["total_identified"] == 3
     assert snap["identified_today"] == 2
     assert snap["discovered_today"] == 2
+
+
+def test_list_jobs_orders_expiring_soon_then_latest_discovery(tmp_path: Path):
+    from datetime import UTC, datetime, timedelta
+
+    today_dt = datetime.now(UTC).date()
+    today_s = today_dt.strftime("%Y-%m-%d")
+    in_2d = (today_dt + timedelta(days=2)).strftime("%Y-%m-%d")
+    older_s = (today_dt - timedelta(days=5)).strftime("%Y-%m-%d")
+    past_s = (today_dt - timedelta(days=2)).strftime("%Y-%m-%d")
+
+    db = StateDB(tmp_path / "order.db")
+    db.upsert_job(
+        {
+            "company": "OlderNoExpiry",
+            "title": "QA Lead",
+            "posted_date": older_s,
+            "verification_status": "Imported from Tracker",
+            "fit_score": 9.0,
+        }
+    )
+    db.upsert_job(
+        {
+            "company": "TodayNoExpiry",
+            "title": "Test Architect",
+            "posted_date": today_s,
+            "verification_status": "Imported from Tracker",
+            "fit_score": 7.5,
+        }
+    )
+    db.upsert_job(
+        {
+            "company": "ExpiringIn2Days",
+            "title": "Director QE",
+            "posted_date": older_s,
+            "verification_status": "Imported from Tracker",
+            "jd_text": f"Deadline: {in_2d}",
+            "fit_score": 7.0,
+        }
+    )
+    db.upsert_job(
+        {
+            "company": "ClosingToday",
+            "title": "AVP QA",
+            "posted_date": f"{older_s} (Closing Date: {today_s})",
+            "verification_status": "Imported from Daily Report",
+            "fit_score": 7.0,
+        }
+    )
+    db.upsert_job(
+        {
+            "company": "AlreadyExpired",
+            "title": "Old Req",
+            "posted_date": older_s,
+            "verification_status": "Imported from Tracker",
+            "jd_text": f"Closing Date: {past_s}",
+            "fit_score": 9.5,
+        }
+    )
+
+    ordered = [j["company"] for j in db.list_jobs(limit=10)]
+    assert ordered == [
+        "ClosingToday",
+        "ExpiringIn2Days",
+        "TodayNoExpiry",
+        "OlderNoExpiry",
+        "AlreadyExpired",
+    ]

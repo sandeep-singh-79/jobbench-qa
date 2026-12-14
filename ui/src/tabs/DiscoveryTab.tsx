@@ -41,20 +41,166 @@ export const DiscoveryTab: React.FC<Props> = ({
   const [jdText, setJdText] = useState("");
   const [expandedJobs, setExpandedJobs] = useState<Record<number, boolean>>({});
   const [statusFilter, setStatusFilter] = useState("");
+  const [portalFilter, setPortalFilter] = useState("");
+  const [companyFilter, setCompanyFilter] = useState("");
+  const [locationFilter, setLocationFilter] = useState("");
+  const [expiryFilter, setExpiryFilter] = useState("");
+  const [minFitFilter, setMinFitFilter] = useState("");
+  const [discoveredWindowFilter, setDiscoveredWindowFilter] = useState("");
+  const [actionableOnly, setActionableOnly] = useState(false);
+  const [directUrlOnly, setDirectUrlOnly] = useState(false);
+  const [atsOnly, setAtsOnly] = useState(false);
+  const [sortBy, setSortBy] = useState<"priority" | "latest_discovered" | "earliest_expiry" | "highest_fit">("priority");
   const [searchQuery, setSearchQuery] = useState("");
 
   const toggleExpanded = (id: number) =>
     setExpandedJobs((prev) => ({ ...prev, [id]: !prev[id] }));
 
+  const portalOptions = useMemo(() => {
+    const s = new Set<string>();
+    jobs.forEach((j) => s.add(j.channel_category || j.portal || "Other / Manual"));
+    return Array.from(s).sort((a, b) => a.localeCompare(b));
+  }, [jobs]);
+
+  const companyOptions = useMemo(() => {
+    const s = new Set<string>();
+    jobs.forEach((j) => {
+      if (j.company) s.add(j.company);
+    });
+    return Array.from(s).sort((a, b) => a.localeCompare(b));
+  }, [jobs]);
+
+  const locationPresetOptions = useMemo(() => {
+    const base = new Set(["Remote", "Gurugram", "Noida", "Delhi", "Hybrid", "Onsite"]);
+    jobs.forEach((j) => {
+      if (j.work_mode && j.work_mode !== "Unknown") base.add(j.work_mode);
+    });
+    return Array.from(base);
+  }, [jobs]);
+
   const filteredJobs = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return jobs.filter((j) => {
-      if (statusFilter && j.status !== statusFilter) return false;
+    const compQ = companyFilter.trim().toLowerCase();
+    const locQ = locationFilter.trim().toLowerCase();
+    const minFit = minFitFilter ? Number(minFitFilter) : null;
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayMs = new Date(`${todayStr}T00:00:00Z`).getTime();
+
+    const list = jobs.filter((j) => {
+      if (statusFilter) {
+        if (statusFilter === "ready_to_apply") {
+          if (!["ready_to_sync", "synced", "prefilled_awaiting_submit"].includes(j.status)) return false;
+        } else if (j.status !== statusFilter) {
+          return false;
+        }
+      }
+      if (actionableOnly && (j.status === "applied" || j.status === "discarded")) return false;
+      if (directUrlOnly && !isSafeHttpUrl(j.url)) return false;
+      if (atsOnly && !j.ats_collision_flag) return false;
+      if (portalFilter && (j.channel_category || j.portal || "Other / Manual") !== portalFilter) return false;
+      if (compQ && !j.company.toLowerCase().includes(compQ)) return false;
+      if (locQ && !`${j.location} ${j.work_mode}`.toLowerCase().includes(locQ)) return false;
+      if (minFit !== null && j.fit_score < minFit) return false;
+
+      const dte = typeof j.days_to_expiry === "number" ? j.days_to_expiry : null;
+      if (expiryFilter === "expiring_soon" && (dte === null || dte < 0)) return false;
+      if (expiryFilter === "today" && dte !== 0) return false;
+      if (expiryFilter === "within_3d" && (dte === null || dte < 0 || dte > 3)) return false;
+      if (expiryFilter === "within_7d" && (dte === null || dte < 0 || dte > 7)) return false;
+      if (expiryFilter === "has_deadline" && !j.expiry_date) return false;
+      if (expiryFilter === "expired" && (dte === null || dte >= 0)) return false;
+
+      if (discoveredWindowFilter) {
+        const dStr = (j.discovery_date || j.created_at || "").slice(0, 10);
+        if (!dStr) return false;
+        const dMs = new Date(`${dStr}T00:00:00Z`).getTime();
+        const ageDays = Math.floor((todayMs - dMs) / 86400000);
+        if (discoveredWindowFilter === "today" && ageDays !== 0) return false;
+        if (discoveredWindowFilter === "3d" && (ageDays < 0 || ageDays > 3)) return false;
+        if (discoveredWindowFilter === "7d" && (ageDays < 0 || ageDays > 7)) return false;
+      }
+
       if (!q) return true;
-      const hay = `${j.title} ${j.company} ${j.location} ${j.portal} ${j.jd_text}`.toLowerCase();
+      const hay = `${j.title} ${j.company} ${j.location} ${j.portal} ${j.channel_category || ""} ${j.jd_text}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [jobs, statusFilter, searchQuery]);
+
+    const priorityCompare = (a: JobRecord, b: JobRecord) => {
+      const aExp = typeof a.days_to_expiry === "number" ? a.days_to_expiry : null;
+      const bExp = typeof b.days_to_expiry === "number" ? b.days_to_expiry : null;
+      const aGrp = aExp !== null && aExp >= 0 ? 0 : aExp === null ? 1 : 2;
+      const bGrp = bExp !== null && bExp >= 0 ? 0 : bExp === null ? 1 : 2;
+      if (aGrp !== bGrp) return aGrp - bGrp;
+      if (aGrp === 0 && aExp !== null && bExp !== null && aExp !== bExp) return aExp - bExp;
+      if (aGrp === 2 && aExp !== null && bExp !== null && aExp !== bExp) return bExp - aExp;
+      const aDisc = a.discovery_date || "";
+      const bDisc = b.discovery_date || "";
+      if (aDisc !== bDisc) return bDisc.localeCompare(aDisc);
+      if (a.fit_score !== b.fit_score) return b.fit_score - a.fit_score;
+      return b.id - a.id;
+    };
+
+    return [...list].sort((a, b) => {
+      if (sortBy === "latest_discovered") {
+        const dCmp = (b.discovery_date || "").localeCompare(a.discovery_date || "");
+        if (dCmp !== 0) return dCmp;
+        return b.fit_score - a.fit_score || b.id - a.id;
+      }
+      if (sortBy === "earliest_expiry") {
+        const aE = a.expiry_date || "9999-99-99";
+        const bE = b.expiry_date || "9999-99-99";
+        if (aE !== bE) return aE.localeCompare(bE);
+        return priorityCompare(a, b);
+      }
+      if (sortBy === "highest_fit") {
+        if (b.fit_score !== a.fit_score) return b.fit_score - a.fit_score;
+        return priorityCompare(a, b);
+      }
+      return priorityCompare(a, b);
+    });
+  }, [
+    jobs,
+    statusFilter,
+    portalFilter,
+    companyFilter,
+    locationFilter,
+    expiryFilter,
+    minFitFilter,
+    discoveredWindowFilter,
+    actionableOnly,
+    directUrlOnly,
+    atsOnly,
+    sortBy,
+    searchQuery,
+  ]);
+
+  const hasAnyFilter = Boolean(
+    statusFilter ||
+      portalFilter ||
+      companyFilter ||
+      locationFilter ||
+      expiryFilter ||
+      minFitFilter ||
+      discoveredWindowFilter ||
+      actionableOnly ||
+      directUrlOnly ||
+      atsOnly ||
+      searchQuery
+  );
+
+  const clearFilters = () => {
+    setStatusFilter("");
+    setPortalFilter("");
+    setCompanyFilter("");
+    setLocationFilter("");
+    setExpiryFilter("");
+    setMinFitFilter("");
+    setDiscoveredWindowFilter("");
+    setActionableOnly(false);
+    setDirectUrlOnly(false);
+    setAtsOnly(false);
+    setSearchQuery("");
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -151,34 +297,163 @@ export const DiscoveryTab: React.FC<Props> = ({
 
       {/* Fitment Scorecards + Filter Bar */}
       <div className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/60 p-3 text-xs">
-          <div className="font-semibold text-white">
-            Discovered Jobs &amp; Fitment Review{" "}
-            <span className="ml-1 font-normal text-slate-400">
-              (Showing {filteredJobs.length} of {jobs.length} — click any job title to inspect JD &amp; portal link)
-            </span>
+        <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 text-xs space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-semibold text-white">
+              Discovered Jobs &amp; Fitment Review{" "}
+              <span className="ml-1 font-normal text-slate-400">
+                (Showing {filteredJobs.length} of {jobs.length} — sorted by Expiring Soon → Latest Discovery; click
+                any job title to inspect JD &amp; portal link)
+              </span>
+            </div>
+            {hasAnyFilter && (
+              <button
+                type="button"
+                onClick={clearFilters}
+                className="rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+              >
+                Clear All Filters
+              </button>
+            )}
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Filter title, company, stack..."
+              placeholder="Search title, company, stack, JD..."
               className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
             />
+            <select
+              value={portalFilter}
+              onChange={(e) => setPortalFilter(e.target.value)}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+            >
+              <option value="">All Portals / Channels</option>
+              {portalOptions.map((p) => (
+                <option key={p} value={p}>
+                  {p}
+                </option>
+              ))}
+            </select>
+            <div>
+              <input
+                type="text"
+                list="discovery-company-list"
+                value={companyFilter}
+                onChange={(e) => setCompanyFilter(e.target.value)}
+                placeholder="Filter company..."
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+              />
+              <datalist id="discovery-company-list">
+                {companyOptions.map((c) => (
+                  <option key={c} value={c} />
+                ))}
+              </datalist>
+            </div>
+            <div>
+              <input
+                type="text"
+                list="discovery-location-list"
+                value={locationFilter}
+                onChange={(e) => setLocationFilter(e.target.value)}
+                placeholder="Filter location / work mode..."
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+              />
+              <datalist id="discovery-location-list">
+                {locationPresetOptions.map((l) => (
+                  <option key={l} value={l} />
+                ))}
+              </datalist>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
+            <select
+              value={expiryFilter}
+              onChange={(e) => setExpiryFilter(e.target.value)}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+            >
+              <option value="">All Expiry / Deadlines</option>
+              <option value="expiring_soon">Expiring Soon (Upcoming)</option>
+              <option value="today">Closing Today (≤ 24h)</option>
+              <option value="within_3d">Closing Within 3 Days</option>
+              <option value="within_7d">Closing Within 7 Days</option>
+              <option value="has_deadline">Has Explicit Closing Date</option>
+              <option value="expired">Already Expired</option>
+            </select>
             <select
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
               className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
             >
               <option value="">All Statuses</option>
-              <option value="discovered">discovered (Pending Approval)</option>
-              <option value="approved">approved</option>
-              <option value="ready_to_sync">ready_to_sync / Ready to Apply</option>
-              <option value="applied">applied</option>
-              <option value="hold">hold / Decision Pending</option>
-              <option value="discarded">discarded</option>
+              <option value="discovered">Pending Approval (discovered)</option>
+              <option value="approved">Approved</option>
+              <option value="ready_to_apply">Ready to Apply (ready/synced/prefill)</option>
+              <option value="applied">Applied</option>
+              <option value="hold">Hold / Decision Pending</option>
+              <option value="discarded">Discarded</option>
             </select>
+            <select
+              value={minFitFilter}
+              onChange={(e) => setMinFitFilter(e.target.value)}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+            >
+              <option value="">Any Fit Score</option>
+              <option value="8.5">Fit ≥ 8.5 (Top Priority)</option>
+              <option value="7.5">Fit ≥ 7.5 (Strong)</option>
+              <option value="7.0">Fit ≥ 7.0 (Good)</option>
+              <option value="6.0">Fit ≥ 6.0 (Borderline+)</option>
+            </select>
+            <select
+              value={discoveredWindowFilter}
+              onChange={(e) => setDiscoveredWindowFilter(e.target.value)}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+            >
+              <option value="">All Discovery Dates</option>
+              <option value="today">Discovered Today</option>
+              <option value="3d">Last 3 Days</option>
+              <option value="7d">Last 7 Days</option>
+            </select>
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as any)}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+            >
+              <option value="priority">Sort: Expiring Soon → Latest Discovered</option>
+              <option value="latest_discovered">Sort: Latest Discovered First</option>
+              <option value="earliest_expiry">Sort: Earliest Closing Date</option>
+              <option value="highest_fit">Sort: Highest Fit Score</option>
+            </select>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 pt-1 text-[11px] text-slate-300">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={actionableOnly}
+                onChange={(e) => setActionableOnly(e.target.checked)}
+              />
+              <span>Open / Actionable Only (hide Applied &amp; Discarded)</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={directUrlOnly}
+                onChange={(e) => setDirectUrlOnly(e.target.checked)}
+              />
+              <span>Direct Portal URL Only</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={atsOnly}
+                onChange={(e) => setAtsOnly(e.target.checked)}
+              />
+              <span>ATS Multi-Req Collision Flagged</span>
+            </label>
           </div>
         </div>
 
@@ -186,6 +461,7 @@ export const DiscoveryTab: React.FC<Props> = ({
           const isOpen = Boolean(expandedJobs[job.id]);
           const hasPortalUrl = isSafeHttpUrl(job.url);
           const fitEntries = Object.entries(job.fit_breakdown || {});
+          const dte = typeof job.days_to_expiry === "number" ? job.days_to_expiry : null;
           return (
             <div key={job.id} className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
               <div className="flex flex-wrap items-start justify-between gap-4">
@@ -207,6 +483,25 @@ export const DiscoveryTab: React.FC<Props> = ({
                     <span className="rounded bg-slate-800 px-2 py-0.5 text-xs text-slate-300">{job.company}</span>
                     <span className="rounded bg-indigo-950 px-2 py-0.5 text-xs text-indigo-300">{job.work_mode}</span>
                     <span className="rounded bg-slate-800 px-2 py-0.5 text-xs text-slate-400">{job.status}</span>
+                    {dte !== null && (
+                      <span
+                        className={`rounded px-2 py-0.5 text-xs font-semibold ${
+                          dte === 0
+                            ? "bg-rose-950 text-rose-300 ring-1 ring-rose-500/40"
+                            : dte > 0 && dte <= 3
+                              ? "bg-amber-950 text-amber-300 ring-1 ring-amber-500/40"
+                              : dte > 3
+                                ? "bg-sky-950 text-sky-300"
+                                : "bg-slate-800 text-slate-500"
+                        }`}
+                      >
+                        {dte === 0
+                          ? `Closing Today (${job.expiry_date})`
+                          : dte > 0
+                            ? `Apply by ${job.expiry_date} (${dte}d left)`
+                            : `Expired (${job.expiry_date})`}
+                      </span>
+                    )}
                   </div>
                   <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
                     <span>
@@ -218,7 +513,7 @@ export const DiscoveryTab: React.FC<Props> = ({
                     </span>
                     <span>•</span>
                     <span>
-                      Posted: <strong className="text-slate-200">{job.posted_date || "-"}</strong>
+                      Discovered: <strong className="text-slate-200">{job.discovery_date || job.posted_date || "-"}</strong>
                     </span>
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">

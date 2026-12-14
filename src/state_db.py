@@ -51,6 +51,27 @@ def _extract_date_iso(raw_date: str) -> str | None:
     return None
 
 
+def _extract_expiry_date(posted_date: str, jd_text: str) -> str:
+    """Extract explicit closing/deadline/apply-by date as YYYY-MM-DD when present."""
+    blob = f"{posted_date or ''}\n{jd_text or ''}"
+    m = re.search(
+        r"(?:closing\s+date|apply\s+by|expires(?:\s+on)?|expiry\s+date|deadline|last\s+date(?:\s+to\s+apply)?|closes\s+on)\s*[:\-–]?\s*"
+        r"([A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})",
+        blob,
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        return ""
+    return _extract_date_iso(m.group(1)) or ""
+
+
+def _date_ordinal_or_zero(iso_date: str) -> int:
+    try:
+        return datetime.strptime(iso_date, "%Y-%m-%d").date().toordinal()
+    except ValueError:
+        return 0
+
+
 def _categorize_channel(raw_portal: str, url: str = "") -> tuple[str, str]:
     """Normalize raw portal/source strings into (top_level_channel, subchannel_label)."""
     p = (raw_portal or "manual").strip()
@@ -144,6 +165,7 @@ class StateDB:
                     work_mode TEXT DEFAULT 'Unknown',
                     salary TEXT DEFAULT 'Undisclosed',
                     posted_date TEXT DEFAULT '',
+                    expiry_date TEXT DEFAULT '',
                     jd_text TEXT DEFAULT '',
                     jd_hash TEXT DEFAULT '',
                     verification_status TEXT DEFAULT 'Active',
@@ -212,6 +234,12 @@ class StateDB:
                 );
                 """
             )
+            job_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(jobs)").fetchall()
+            }
+            if "expiry_date" not in job_cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN expiry_date TEXT DEFAULT '';")
             cols = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(token_telemetry)").fetchall()
@@ -239,6 +267,8 @@ class StateDB:
         url = str(payload.get("url", ""))
         dedup_key = payload.get("dedup_key") or make_dedup_key(company, title, external_id, url)
         jd_text = str(payload.get("jd_text", ""))
+        posted_date = str(payload.get("posted_date", today_date_str()))
+        expiry_date = str(payload.get("expiry_date") or _extract_expiry_date(posted_date, jd_text))
         jd_hash = hashlib.sha256(jd_text.encode("utf-8")).hexdigest()[:16] if jd_text else ""
         now = utc_now_iso()
 
@@ -255,6 +285,7 @@ class StateDB:
                         ats_collision_flag = ?,
                         ats_notes = ?,
                         verdict = ?,
+                        expiry_date = CASE WHEN ? != '' THEN ? ELSE expiry_date END,
                         updated_at = ?
                     WHERE id = ?
                     """,
@@ -266,6 +297,8 @@ class StateDB:
                         int(bool(payload.get("ats_collision_flag", False))),
                         str(payload.get("ats_notes", "")),
                         payload.get("verdict", "Hold"),
+                        expiry_date,
+                        expiry_date,
                         now,
                         existing["id"],
                     ),
@@ -276,11 +309,11 @@ class StateDB:
                 """
                 INSERT INTO jobs (
                     dedup_key, external_id, portal, url, title, company, location,
-                    work_mode, salary, posted_date, jd_text, jd_hash,
+                    work_mode, salary, posted_date, expiry_date, jd_text, jd_hash,
                     verification_status, fit_score, fit_breakdown_json, watchouts_json,
                     ats_collision_flag, ats_notes, verdict, status, archetype,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     dedup_key,
@@ -292,7 +325,8 @@ class StateDB:
                     str(payload.get("location", "")),
                     str(payload.get("work_mode", "Unknown")),
                     str(payload.get("salary", "Undisclosed")),
-                    str(payload.get("posted_date", today_date_str())),
+                    posted_date,
+                    expiry_date,
                     jd_text,
                     jd_hash,
                     str(payload.get("verification_status", "Active")),
@@ -327,14 +361,27 @@ class StateDB:
         with self._connect() as conn:
             if status:
                 rows = conn.execute(
-                    "SELECT * FROM jobs WHERE status = ? ORDER BY id DESC LIMIT ?",
-                    (status, limit),
+                    "SELECT * FROM jobs WHERE status = ? ORDER BY id DESC",
+                    (status,),
                 ).fetchall()
             else:
-                rows = conn.execute(
-                    "SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,)
-                ).fetchall()
-            return [self._hydrate_job(r) for r in rows]
+                rows = conn.execute("SELECT * FROM jobs ORDER BY id DESC").fetchall()
+
+        hydrated = [self._hydrate_job(r) for r in rows]
+
+        def sort_key(job: dict[str, Any]) -> tuple[int, int, int, float, int]:
+            days = job.get("days_to_expiry")
+            disc_ord = _date_ordinal_or_zero(str(job.get("discovery_date", "")))
+            fit = float(job.get("fit_score", 0.0) or 0.0)
+            jid = int(job.get("id", 0) or 0)
+            if isinstance(days, int) and days >= 0:
+                return (0, days, -disc_ord, -fit, -jid)
+            if days is None:
+                return (1, 0, -disc_ord, -fit, -jid)
+            return (2, -int(days), -disc_ord, -fit, -jid)
+
+        hydrated.sort(key=sort_key)
+        return hydrated[:limit]
 
     def _hydrate_job(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
@@ -342,6 +389,26 @@ class StateDB:
         d["watchouts"] = json.loads(d.pop("watchouts_json", "[]") or "[]")
         d["ats_collision_flag"] = bool(d.get("ats_collision_flag"))
         d["tracker_synced"] = bool(d.get("tracker_synced"))
+
+        ver_status = str(d.get("verification_status", "") or "")
+        posted = str(d.get("posted_date", "") or "")
+        created_date = str(d.get("created_at", "") or "")[:10]
+        if ver_status.startswith("Imported from "):
+            discovery_date = _extract_date_iso(posted) or created_date
+        else:
+            discovery_date = created_date or _extract_date_iso(posted) or ""
+        d["discovery_date"] = discovery_date
+
+        expiry_date = str(d.get("expiry_date") or "").strip() or _extract_expiry_date(
+            posted, str(d.get("jd_text", "") or "")
+        )
+        d["expiry_date"] = expiry_date
+        today_ord = _date_ordinal_or_zero(today_date_str())
+        exp_ord = _date_ordinal_or_zero(expiry_date) if expiry_date else 0
+        d["days_to_expiry"] = (exp_ord - today_ord) if (expiry_date and exp_ord and today_ord) else None
+
+        cat, _ = _categorize_channel(str(d.get("portal", "manual")), str(d.get("url", "")))
+        d["channel_category"] = cat
         return d
 
     def update_job_fields(self, job_id: int, **fields: Any) -> None:

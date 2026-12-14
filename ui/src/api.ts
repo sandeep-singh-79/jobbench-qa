@@ -9,6 +9,10 @@ export interface JobRecord {
   work_mode: string;
   salary: string;
   posted_date: string;
+  discovery_date?: string;
+  expiry_date?: string;
+  days_to_expiry?: number | null;
+  channel_category?: string;
   jd_text: string;
   verification_status: string;
   fit_score: number;
