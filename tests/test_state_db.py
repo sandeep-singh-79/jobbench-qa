@@ -60,3 +60,39 @@ def test_sqlite_dedup_and_analytics(tmp_path: Path):
     tel = db.get_telemetry_summary()
     assert tel["cumulative"]["input_tokens"] == 100
     assert tel["cumulative"]["output_tokens"] == 50
+
+
+def test_channel_yield_categorization_and_hierarchy(tmp_path: Path):
+    db = StateDB(tmp_path / "channels.db")
+    samples = [
+        {"company": "C1", "title": "QA1", "portal": "instahyre", "status": "applied"},
+        {"company": "C2", "title": "QA2", "portal": "instahyre / zyoin", "status": "discovered"},
+        {"company": "C3", "title": "QA3", "portal": "instahyre / scaling theory", "status": "hold"},
+        {
+            "company": "C4",
+            "title": "QA4",
+            "portal": "https://jobs.natwestgroup.com/se",
+            "url": "https://jobs.natwestgroup.com/search/jobs/1",
+            "status": "ready_to_sync",
+        },
+        {"company": "C5", "title": "QA5", "portal": "naukri", "status": "applied"},
+        {"company": "C6", "title": "QA6", "portal": "lever", "status": "discarded"},
+    ]
+    for s in samples:
+        db.upsert_job(s)
+
+    funnel = db.get_funnel_metrics()
+    assert funnel["channel_yield"]["Instahyre"] == 3
+    assert funnel["channel_yield"]["Naukri"] == 1
+    assert funnel["channel_yield"]["Company Career Pages"] == 1
+    assert funnel["channel_yield"]["ATS Platforms"] == 1
+
+    by_cat = {c["channel"]: c for c in funnel["channel_hierarchy"]}
+    instahyre = by_cat["Instahyre"]
+    assert instahyre["total"] == 3
+    assert instahyre["applied"] == 1
+    assert instahyre["decision_pending"] == 2
+    sub_names = {s["name"] for s in instahyre["subchannels"]}
+    assert {"Instahyre Direct", "Zyoin", "Scaling Theory"} <= sub_names
+    career_subs = {s["name"] for s in by_cat["Company Career Pages"]["subchannels"]}
+    assert "jobs.natwestgroup.com" in career_subs

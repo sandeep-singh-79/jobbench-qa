@@ -22,6 +22,7 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
    - Select a portal (`linkedin`, `naukri`, `indeed`, or any custom portal you added).
    - Enter your **Email / Username** and **Password**.
    - Click **Save Local Credentials**. Credentials are written strictly to gitignored `config/credentials.local.yaml` with `chmod 600` permissions, never synced online, and never returned in API responses (only `SET` / `NOT SET` is shown).
+   - Click **Test Sign-In** next to any `SET` portal to verify login inside an isolated `ego-browser` Space (if 2FA/CAPTCHA verification is triggered, complete it in the open `ego-browser` window so the session cookies persist in that Space).
 4. **Add Extra Portals to Scrape (Tab 5 → `Add / Configure Scrape Portals`):**
    - Enter a **Portal Name / Slug** (e.g., `instahyre`, `wellfound`, `cutshort`).
    - Choose **Primary Driver**:
@@ -45,10 +46,10 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
 ### Tab 0 — `Dashboard & Today` & Live Pipeline Strip
 - **Live Pipeline Stage Bar (All Tabs):** Whenever any phase or **Run Full Pipeline** runs, a live progress strip under the top navigation shows the active stage (`Phase A: Discover` → `Approval` → `Phase B1: CV Studio` → `Phase B2: Red-Team` → `Phase C1: Drive & Sheets` → `Phase C2: Prefill`) with a real-time spinner and status badge across whichever tab you are viewing.
 - **Today's Snapshot & Activity Trail:** Tracks roles discovered today, pending human approvals, drafts currently in recruiter review, jobs synced today, and a live **Recent Stage Activity Trail** backed by `GET /api/activity`.
-- **Pipeline Funnel & Analytics:** Shows `Applied`, `Ready to Apply`, `Decision Pending`, `Discarded`, work-mode split (`Remote`, `Gurugram`, `Delhi`, `Noida`), and channel yield.
+- **Pipeline Funnel & Analytics:** Shows `Applied`, `Ready to Apply`, `Decision Pending`, `Discarded`, work-mode split (`Remote`, `Gurugram`, `Delhi`, `Noida`), and categorized **Channel Yield** (`Naukri`, `Indeed`, `LinkedIn`, `Instahyre`, `Company Career Pages`, `ATS Platforms`, `Job Boards & Aggregators`) — click any channel to expand its sub-level status breakdown and individual sub-channels/agencies.
 - **Provider Health & Budget / Token Burn:** Displays live provider readiness, **Daily & Monthly USD Spend** progress bars (`WITHIN BUDGET` / `SOFT DOWNGRADE ACTIVE` at ≥80% / `HARD CAP REACHED` at 100%, returning HTTP `429` across all LLM endpoints including `/api/pipeline/run-full`), and token/cost burn broken down by step and tier (`worker` vs. `advisor`).
-- **High-Value Sub-Task Logs & Telemetry Export:** Filterable JSONL sub-task event viewer (`llm_call` including failed/fallback attempts, `budget_event`, `scrape_sanitize`, `docx_lint`, `redteam_gate`, `drive_sync`, `portal_prefill`) stored in `data/logs/events.jsonl` (`chmod 600`, rotating, auto-redacting secret keys while preserving `*_tokens` counters). Filterable via `GET /api/telemetry` (`job_id`, `step`, `provider`, `event`, `date_from`, `date_to`) and `GET /api/budget`, with one-click formula-safe **Telemetry CSV** and **Events JSONL** downloads (or via `.venv/bin/python -m src.cli telemetry --export out.csv|out.jsonl`).
-- **Quick-Run Controls:** Trigger **Run Phase A Discovery** or **Run Full Pipeline (Sample)** with live per-stage progression.
+- **High-Value Sub-Task Logs & Telemetry Export:** Filterable JSONL sub-task event viewer (`llm_call` including failed/fallback attempts, `budget_event`, `scrape_sanitize`, `docx_lint`, `redteam_gate`, `drive_sync`, `portal_prefill`, `credential_test`) stored in `data/logs/events.jsonl` (`chmod 600`, rotating, auto-redacting secret keys while preserving `*_tokens` counters). Filterable via `GET /api/telemetry` (`job_id`, `step`, `provider`, `event`, `date_from`, `date_to`) and `GET /api/budget`, with one-click formula-safe **Telemetry CSV** and **Events JSONL** downloads (or via `.venv/bin/python -m src.cli telemetry --export out.csv|out.jsonl`).
+- **Quick-Run Controls:** Click **Pull Google Drive Data** (`POST /api/sync/pull` or `.venv/bin/python -m src.cli pull`) to import/update historical rows from `Job Application Tracker - 2026` and `QA Leadership Job Reports - 2026`, or trigger **Run Phase A Discovery** / **Run Full Pipeline (Sample)** with live per-stage progression.
 
 ---
 
@@ -114,7 +115,7 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
 ---
 
 ### Tab 5 — `Config & Permissions`
-- **Local-Only Portal Credentials Vault:** Add, rotate, or clear local portal logins (`config/credentials.local.yaml`, `chmod 600`).
+- **Local-Only Portal Credentials Vault:** Add, **Test Sign-In** (against `ego-browser` Space), rotate, or clear local portal logins (`config/credentials.local.yaml`, `chmod 600`).
 - **Add / Configure Scrape Portals:** Add, tune, or delete job portals (`config/config.yaml`).
 - **Review Gate, Budget & Token Management:** Adjust `review_threshold`, `max_review_loops`, `dry_run`, and budget guardrails (`daily_usd_cap`, `monthly_usd_cap`, `max_tokens_per_job`, `soft_downgrade_pct`, `hard_stop_at_cap`), plus inspect **Tier & Per-Stage Model Routing** (`discover` on Flash, `generate`/`review` on Sonnet, `escalate` on Opus).
 - **Least-Privilege Tool Matrix:** Read-only audit view of allowed/denied actions and Hermes `toolsets` per agent role.

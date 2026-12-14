@@ -24,6 +24,7 @@ HIGH_VALUE_EVENTS = frozenset(
         "redteam_gate",
         "drive_sync",
         "portal_prefill",
+        "credential_test",
     }
 )
 

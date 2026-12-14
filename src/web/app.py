@@ -435,6 +435,17 @@ def create_app(
             "portal_credentials": check_portal_credentials_status(ctx.cfg),
         }
 
+    @app.post("/api/credentials/{portal_name}/test")
+    def api_test_credentials(portal_name: str) -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            scraper = EgoLiteScraper(ctx.cfg, dry_run=ctx.cfg.app.dry_run)
+            return scraper.test_portal_login(portal_name)
+        except PermissionDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/portals")
     def api_upsert_portal(req: PortalUpsertRequest) -> dict[str, Any]:
         ctx = get_ctx()

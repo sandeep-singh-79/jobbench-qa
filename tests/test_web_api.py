@@ -126,10 +126,23 @@ def test_in_app_credentials_and_dynamic_portals(tmp_path: Path):
     assert cred_res.json()["portal_credentials"]["instahyre"]["password_status"] == "SET"
     assert stat.S_IMODE(cred_path.stat().st_mode) == 0o600
 
-    # 3. Clear credentials and delete custom portal
+    # Test Sign-In endpoint (dry-run mode) returns ok without leaking secrets
+    test_res = client.post("/api/credentials/instahyre/test")
+    assert test_res.status_code == 200
+    assert "my-local-only-password" not in test_res.text
+    assert "testuser@example.com" not in test_res.text
+    assert test_res.json()["ok"] is True
+    assert test_res.json()["status"] == "dry_run_ok"
+
+    # 3. Clear credentials and test missing_credentials status, then delete custom portal
     del_cred = client.delete("/api/credentials/instahyre")
     assert del_cred.status_code == 200
     assert del_cred.json()["portal_credentials"]["instahyre"]["password_status"] == "NOT SET"
+
+    missing_res = client.post("/api/credentials/instahyre/test")
+    assert missing_res.status_code == 200
+    assert missing_res.json()["ok"] is False
+    assert missing_res.json()["status"] == "missing_credentials"
 
     del_portal = client.delete("/api/portals/instahyre")
     assert del_portal.status_code == 200

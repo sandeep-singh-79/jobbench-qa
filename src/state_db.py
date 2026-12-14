@@ -8,6 +8,7 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 
 def utc_now_iso() -> str:
@@ -30,6 +31,68 @@ def make_dedup_key(company: str, title: str, external_id: str = "", url: str = "
     else:
         raw = f"{norm_company}|{norm_title}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def _categorize_channel(raw_portal: str, url: str = "") -> tuple[str, str]:
+    """Normalize raw portal/source strings into (top_level_channel, subchannel_label)."""
+    p = (raw_portal or "manual").strip()
+    pl = p.lower()
+    ul = (url or "").strip().lower()
+    host = ""
+    if ul.startswith(("http://", "https://")):
+        host = urlparse(ul).netloc.removeprefix("www.")
+    elif pl.startswith(("http://", "https://")):
+        host = urlparse(pl).netloc.removeprefix("www.")
+
+    primary_portals = [
+        ("naukri", "Naukri"),
+        ("linkedin", "LinkedIn"),
+        ("indeed", "Indeed"),
+        ("instahyre", "Instahyre"),
+        ("hirist", "Hirist"),
+        ("foundit", "Foundit"),
+        ("monster", "Foundit"),
+        ("wellfound", "Wellfound"),
+        ("cutshort", "Cutshort"),
+    ]
+    for token, category in primary_portals:
+        if token in pl or token in host:
+            if "/" in p and not pl.startswith("http"):
+                parts = [seg.strip() for seg in p.split("/") if seg.strip()]
+                tail = " / ".join(s for s in parts if s.lower() != token)
+                sub = tail.title() if tail else f"{category} Direct"
+            else:
+                sub = f"{category} Direct"
+            return category, sub
+
+    if any(k in pl or k in host for k in ("greenhouse", "lever", "ashby", "workday", "oracle", "rippling", "smartrecruiters", "icims")):
+        sub = host or p.title()
+        return "ATS Platforms", sub
+
+    if any(
+        k in pl
+        for k in ("job board", "careerjet", "testdevjobs", "built in", "jobaaj", "qa jobs india", "torre", "weekday", "codingjobboa")
+    ):
+        return "Job Boards & Aggregators", p.title()
+
+    if "email" in pl or "referral" in pl:
+        return "Direct Email & Referrals", p.title()
+
+    if "direct" in pl or "career" in pl or host:
+        sub = host or p.title()
+        return "Company Career Pages", sub
+
+    return "Other / Manual", p.title()
+
+
+def _bucket_status(status: str) -> str:
+    if status == "applied":
+        return "applied"
+    if status in ("ready_to_sync", "synced", "prefilled_awaiting_submit"):
+        return "ready_to_apply"
+    if status == "discarded":
+        return "discarded"
+    return "decision_pending"
 
 
 class StateDB:
@@ -601,7 +664,7 @@ class StateDB:
             "discarded": 0,
         }
         work_modes = {"Remote": 0, "Gurugram": 0, "Delhi": 0, "Noida": 0, "Other": 0}
-        channels: dict[str, int] = {}
+        cat_buckets: dict[str, dict[str, Any]] = {}
         for j in all_jobs:
             st = j.get("status", "discovered")
             by_status[st] = by_status.get(st, 0) + 1
@@ -610,8 +673,44 @@ class StateDB:
                 work_modes[wm] += 1
             else:
                 work_modes["Other"] += 1
-            p = j.get("portal", "manual")
-            channels[p] = channels.get(p, 0) + 1
+
+            cat, sub = _categorize_channel(str(j.get("portal", "manual")), str(j.get("url", "")))
+            bucket = _bucket_status(st)
+            entry = cat_buckets.setdefault(
+                cat,
+                {
+                    "channel": cat,
+                    "total": 0,
+                    "applied": 0,
+                    "ready_to_apply": 0,
+                    "decision_pending": 0,
+                    "discarded": 0,
+                    "_subs": {},
+                },
+            )
+            entry["total"] += 1
+            entry[bucket] += 1
+            sub_entry = entry["_subs"].setdefault(
+                sub,
+                {
+                    "name": sub,
+                    "total": 0,
+                    "applied": 0,
+                    "ready_to_apply": 0,
+                    "decision_pending": 0,
+                    "discarded": 0,
+                },
+            )
+            sub_entry["total"] += 1
+            sub_entry[bucket] += 1
+
+        hierarchy: list[dict[str, Any]] = []
+        channels: dict[str, int] = {}
+        for item in sorted(cat_buckets.values(), key=lambda x: (-x["total"], x["channel"])):
+            subs = sorted(item.pop("_subs").values(), key=lambda s: (-s["total"], s["name"]))
+            item["subchannels"] = subs
+            hierarchy.append(item)
+            channels[item["channel"]] = item["total"]
 
         ready_to_apply = by_status["ready_to_sync"] + by_status["synced"] + by_status["prefilled_awaiting_submit"]
         decision_pending = by_status["discovered"] + by_status["approved"] + by_status["drafted"] + by_status["review_failed"] + by_status["hold"]
@@ -624,4 +723,5 @@ class StateDB:
             "by_status": by_status,
             "work_mode_split": work_modes,
             "channel_yield": channels,
+            "channel_hierarchy": hierarchy,
         }

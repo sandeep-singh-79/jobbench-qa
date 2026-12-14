@@ -1,5 +1,16 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Activity, ArrowUpRight, CheckCircle2, Cpu, Download, Play, RefreshCw, Sparkles } from "lucide-react";
+import {
+  Activity,
+  ArrowUpRight,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  Download,
+  Play,
+  RefreshCw,
+  Sparkles,
+} from "lucide-react";
 import { api } from "../api";
 
 interface Props {
@@ -33,6 +44,10 @@ export const DashboardTab: React.FC<Props> = ({
   const [stepFilter, setStepFilter] = useState("");
   const [eventFilter, setEventFilter] = useState("");
   const [filteredEvents, setFilteredEvents] = useState<any[]>([]);
+  const [expandedChannels, setExpandedChannels] = useState<Record<string, boolean>>({});
+
+  const toggleChannel = (channel: string) =>
+    setExpandedChannels((prev) => ({ ...prev, [channel]: !prev[channel] }));
 
   const loadFilteredLogs = useCallback(async () => {
     try {
@@ -180,17 +195,82 @@ export const DashboardTab: React.FC<Props> = ({
               </div>
             </div>
             <div>
-              <div className="mb-2 text-xs font-semibold uppercase text-slate-400">Channel Yield</div>
+              <div className="mb-2 flex items-center justify-between">
+                <span className="text-xs font-semibold uppercase text-slate-400">Channel Yield</span>
+                <span className="text-[11px] text-slate-500">Click channel for breakdown</span>
+              </div>
               <div className="space-y-1.5 text-xs">
-                {Object.entries(funnel.channel_yield || {}).length === 0 ? (
-                  <div className="text-slate-500">No channels recorded yet.</div>
+                {(funnel.channel_hierarchy || []).length === 0 ? (
+                  Object.entries(funnel.channel_yield || {}).length === 0 ? (
+                    <div className="text-slate-500">No channels recorded yet.</div>
+                  ) : (
+                    Object.entries(funnel.channel_yield || {}).map(([ch, count]) => (
+                      <div key={ch} className="flex items-center justify-between rounded bg-slate-950/60 px-2.5 py-1.5">
+                        <span className="text-slate-300">{ch}</span>
+                        <span className="font-mono font-semibold text-white">{String(count)}</span>
+                      </div>
+                    ))
+                  )
                 ) : (
-                  Object.entries(funnel.channel_yield || {}).map(([ch, count]) => (
-                    <div key={ch} className="flex items-center justify-between rounded bg-slate-950/60 px-2.5 py-1.5">
-                      <span className="text-slate-300">{ch}</span>
-                      <span className="font-mono font-semibold text-white">{String(count)}</span>
-                    </div>
-                  ))
+                  (funnel.channel_hierarchy || []).map((cat: any) => {
+                    const isOpen = Boolean(expandedChannels[cat.channel]);
+                    const subs: any[] = cat.subchannels || [];
+                    return (
+                      <div key={cat.channel} className="rounded bg-slate-950/60">
+                        <button
+                          type="button"
+                          onClick={() => toggleChannel(cat.channel)}
+                          className="flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left hover:bg-slate-900/80"
+                        >
+                          <span className="inline-flex items-center gap-1.5 font-medium text-slate-200">
+                            {isOpen ? (
+                              <ChevronDown className="h-3.5 w-3.5 text-indigo-400" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
+                            )}
+                            {cat.channel}
+                          </span>
+                          <span className="font-mono font-semibold text-white">{cat.total}</span>
+                        </button>
+                        {isOpen && (
+                          <div className="border-t border-slate-800/80 px-3 py-2 space-y-1.5">
+                            <div className="flex flex-wrap gap-1.5 text-[10px]">
+                              <span className="rounded bg-emerald-950/80 px-1.5 py-0.5 text-emerald-300">
+                                Applied: {cat.applied}
+                              </span>
+                              <span className="rounded bg-sky-950/80 px-1.5 py-0.5 text-sky-300">
+                                Ready: {cat.ready_to_apply}
+                              </span>
+                              <span className="rounded bg-amber-950/80 px-1.5 py-0.5 text-amber-300">
+                                Pending: {cat.decision_pending}
+                              </span>
+                              <span className="rounded bg-rose-950/80 px-1.5 py-0.5 text-rose-300">
+                                Discarded: {cat.discarded}
+                              </span>
+                            </div>
+                            <div className="space-y-1 border-l border-slate-700 pl-2.5">
+                              {subs.map((sub: any) => (
+                                <div
+                                  key={sub.name}
+                                  className="flex items-center justify-between text-[11px] text-slate-300"
+                                >
+                                  <span className="truncate pr-2" title={sub.name}>
+                                    {sub.name}
+                                  </span>
+                                  <span className="shrink-0 font-mono text-slate-200">
+                                    {sub.total}
+                                    <span className="ml-1.5 text-[10px] text-slate-500">
+                                      ({sub.applied} app)
+                                    </span>
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
                 )}
               </div>
             </div>
@@ -376,6 +456,7 @@ export const DashboardTab: React.FC<Props> = ({
               <option value="escalate">escalate</option>
               <option value="sync">sync</option>
               <option value="prefill">prefill</option>
+              <option value="auth">auth</option>
             </select>
             <select
               value={eventFilter}
@@ -390,6 +471,7 @@ export const DashboardTab: React.FC<Props> = ({
               <option value="redteam_gate">redteam_gate</option>
               <option value="drive_sync">drive_sync</option>
               <option value="portal_prefill">portal_prefill</option>
+              <option value="credential_test">credential_test</option>
             </select>
             <a
               href={`/api/telemetry/export?format=csv&source=telemetry${stepFilter ? `&step=${encodeURIComponent(stepFilter)}` : ""}`}

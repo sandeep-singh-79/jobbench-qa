@@ -100,6 +100,8 @@ export const api = {
     req<any>("/api/config/thresholds", { method: "PUT", body: JSON.stringify(payload) }),
   saveCredentials: (portal: string, email: string, password: string) =>
     req<any>("/api/credentials", { method: "PUT", body: JSON.stringify({ portal, email, password }) }),
+  testCredentials: (portal: string) =>
+    req<any>(`/api/credentials/${encodeURIComponent(portal)}/test`, { method: "POST" }),
   deleteCredentials: (portal: string) =>
     req<any>(`/api/credentials/${encodeURIComponent(portal)}`, { method: "DELETE" }),
   upsertPortal: (payload: Record<string, unknown>) =>

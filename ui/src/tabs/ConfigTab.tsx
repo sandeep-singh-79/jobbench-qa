@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from "react";
-import { Globe, KeyRound, Plus, Save, Shield, Trash2 } from "lucide-react";
+import { Globe, KeyRound, Loader2, LogIn, Plus, Save, Shield, Trash2 } from "lucide-react";
 
 interface Props {
   config: any;
   permissions: any[];
   onSaveThresholds: (payload: Record<string, unknown>) => Promise<void>;
   onSaveCredentials: (portal: string, email: string, password: string) => Promise<void>;
+  onTestCredentials: (portal: string) => Promise<any>;
   onDeleteCredentials: (portal: string) => Promise<void>;
   onUpsertPortal: (payload: Record<string, unknown>) => Promise<void>;
   onDeletePortal: (portal: string) => Promise<void>;
@@ -17,6 +18,7 @@ export const ConfigTab: React.FC<Props> = ({
   permissions,
   onSaveThresholds,
   onSaveCredentials,
+  onTestCredentials,
   onDeleteCredentials,
   onUpsertPortal,
   onDeletePortal,
@@ -38,6 +40,8 @@ export const ConfigTab: React.FC<Props> = ({
   const [credPortal, setCredPortal] = useState("linkedin");
   const [credEmail, setCredEmail] = useState("");
   const [credPassword, setCredPassword] = useState("");
+  const [testingPortal, setTestingPortal] = useState<string | null>(null);
+  const [credTestResults, setCredTestResults] = useState<Record<string, any>>({});
 
   // Custom portal builder state
   const [portalName, setPortalName] = useState("");
@@ -165,34 +169,76 @@ export const ConfigTab: React.FC<Props> = ({
           <div className="space-y-1.5 pt-2">
             {Object.entries(credStatusMap).map(([portal, st]: [string, any]) => {
               const isSet = st.email_status === "SET" && st.password_status === "SET";
+              const testRes = credTestResults[portal];
+              const isTesting = testingPortal === portal;
               return (
-                <div key={portal} className="flex items-center justify-between rounded-lg bg-slate-950/70 px-3 py-2">
-                  <div>
-                    <span className="font-semibold uppercase text-white">{portal}</span>
-                    <span className="ml-2 font-mono text-slate-400">
-                      Email: {st.email_status} • Password: {st.password_status}
-                    </span>
+                <div key={portal} className="rounded-lg bg-slate-950/70 px-3 py-2 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <span className="font-semibold uppercase text-white">{portal}</span>
+                      <span className="ml-2 font-mono text-slate-400">
+                        Email: {st.email_status} • Password: {st.password_status}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`rounded px-2 py-0.5 font-semibold ${
+                          isSet ? "bg-emerald-950 text-emerald-300" : "bg-amber-950 text-amber-300"
+                        }`}
+                      >
+                        {isSet ? "SET" : "NOT SET"}
+                      </span>
+                      {isSet && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busy || isTesting}
+                            onClick={async () => {
+                              setTestingPortal(portal);
+                              try {
+                                const res = await onTestCredentials(portal);
+                                if (res) {
+                                  setCredTestResults((prev) => ({ ...prev, [portal]: res }));
+                                }
+                              } finally {
+                                setTestingPortal(null);
+                              }
+                            }}
+                            title={`Test sign-in using saved ${portal} credentials`}
+                            className="inline-flex items-center gap-1 rounded border border-sky-700/70 bg-sky-950/70 px-2 py-0.5 text-[11px] font-medium text-sky-200 hover:bg-sky-900/70 disabled:opacity-50"
+                          >
+                            {isTesting ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <LogIn className="h-3 w-3" />
+                            )}
+                            Test Sign-In
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteCredentials(portal)}
+                            disabled={busy || isTesting}
+                            title={`Clear ${portal} credentials`}
+                            className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-rose-400"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`rounded px-2 py-0.5 font-semibold ${
-                        isSet ? "bg-emerald-950 text-emerald-300" : "bg-amber-950 text-amber-300"
+                  {testRes && (
+                    <div
+                      className={`rounded px-2 py-1 text-[11px] ${
+                        testRes.ok
+                          ? "bg-emerald-950/60 text-emerald-300"
+                          : "bg-amber-950/60 text-amber-300"
                       }`}
                     >
-                      {isSet ? "SET" : "NOT SET"}
-                    </span>
-                    {isSet && (
-                      <button
-                        type="button"
-                        onClick={() => onDeleteCredentials(portal)}
-                        disabled={busy}
-                        title={`Clear ${portal} credentials`}
-                        className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-rose-400"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
+                      <span className="font-mono font-semibold">[{testRes.status}]</span>{" "}
+                      {testRes.message}
+                    </div>
+                  )}
                 </div>
               );
             })}

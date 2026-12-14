@@ -16,6 +16,16 @@ from src.scrapers.base import (
     strip_html_boilerplate,
     validate_scrape_target,
 )
+from src.telemetry_logger import get_subtask_logger
+
+PORTAL_LOGIN_URLS: dict[str, str] = {
+    "linkedin": "https://www.linkedin.com/login",
+    "naukri": "https://www.naukri.com/nlogin/login",
+    "indeed": "https://secure.indeed.com/auth",
+    "hirist": "https://www.hirist.tech/",
+    "foundit": "https://www.foundit.in/rio/login",
+    "instahyre": "https://www.instahyre.com/login/",
+}
 
 
 class EgoLiteScraper:
@@ -76,6 +86,177 @@ class EgoLiteScraper:
             "local_creds_configured": "SET" if has_local_creds else "NOT SET",
             "session_mode": "isolated_space",
         }
+
+    def test_portal_login(self, portal_name: str) -> dict[str, Any]:
+        """Verify local portal credentials via an isolated ego-browser Space (never echoes secrets)."""
+        assert_permitted("portal-scraper", "scrape_read")
+        slug = portal_name.strip().lower().replace("-", "_").replace(" ", "_")
+        portal_cfg = self.cfg.portals.get(slug)
+        space = (portal_cfg.ego_space if portal_cfg and portal_cfg.ego_space else f"job-ops-{slug}")
+        email, password = get_portal_credentials(slug, self.cfg)
+        logger = get_subtask_logger(self.cfg.storage.log_file)
+
+        if not email or not password:
+            res = {
+                "portal": slug,
+                "ok": False,
+                "status": "missing_credentials",
+                "space": space,
+                "login_url": "",
+                "final_url": "",
+                "message": "No local email/username and password configured for this portal.",
+            }
+            logger.log("credential_test", step="auth", status="error", details={"portal": slug, "status": res["status"]})
+            return res
+
+        login_url = PORTAL_LOGIN_URLS.get(slug, "")
+        if not login_url and portal_cfg and portal_cfg.search_urls:
+            login_url = str(portal_cfg.search_urls[0]).strip()
+        if not login_url:
+            res = {
+                "portal": slug,
+                "ok": False,
+                "status": "no_login_url",
+                "space": space,
+                "login_url": "",
+                "final_url": "",
+                "message": "No login URL or search URL configured for this portal.",
+            }
+            logger.log("credential_test", step="auth", status="error", details={"portal": slug, "status": res["status"]})
+            return res
+
+        validate_scrape_target(login_url)
+
+        if self.dry_run:
+            res = {
+                "portal": slug,
+                "ok": True,
+                "status": "dry_run_ok",
+                "space": space,
+                "login_url": login_url,
+                "final_url": login_url,
+                "message": "Dry-run verified: local credentials are SET and ready (live browser login skipped).",
+            }
+            logger.log("credential_test", step="auth", status="ok", details={"portal": slug, "status": res["status"]})
+            return res
+
+        if not self.is_available():
+            res = {
+                "portal": slug,
+                "ok": False,
+                "status": "ego_lite_unavailable",
+                "space": space,
+                "login_url": login_url,
+                "final_url": "",
+                "message": "ego-browser binary not found on macOS. Install/enable ego-lite to test live login.",
+            }
+            logger.log("credential_test", step="auth", status="error", details={"portal": slug, "status": res["status"]})
+            return res
+
+        space_json = json.dumps(space)
+        url_json = json.dumps(login_url)
+        email_json = json.dumps(email)
+        password_json = json.dumps(password)
+        script = (
+            f"const SPACE = {space_json};\n"
+            f"const LOGIN_URL = {url_json};\n"
+            "let task;\n"
+            "const existing = await findTaskSpace(SPACE);\n"
+            "if (!existing) {\n"
+            "  task = await createTaskSpace(SPACE);\n"
+            "} else if (existing.ownership === 'user') {\n"
+            "  task = await claimTaskSpace(SPACE);\n"
+            "} else if (existing.ownership === 'agentDelegatedToUser') {\n"
+            "  task = await takeOverTaskSpace(SPACE);\n"
+            "} else {\n"
+            "  task = await useTaskSpace(SPACE);\n"
+            "}\n"
+            "const pages = await task.pages();\n"
+            "const page = pages[0] || task.page('p1');\n"
+            "await page.goto(LOGIN_URL);\n"
+            "const preState = await page.evaluate(() => {\n"
+            "  const pw = document.querySelector('input[type=\"password\"]');\n"
+            "  const u = document.querySelector('input[type=\"email\"], input[name=\"session_key\"], input[name=\"username\"], input[id*=\"email\"], input[id*=\"username\"], input[type=\"text\"]');\n"
+            "  return { url: location.href, hasPw: Boolean(pw), hasUser: Boolean(u) };\n"
+            "});\n"
+            "let result = { outcome: 'unknown', finalUrl: preState.url };\n"
+            "const isChallenge = (txt, u) => /captcha|challenge|checkpoint|two-step|otp|verify you are human|security verification/i.test((txt || '') + ' ' + (u || ''));\n"
+            "if (!preState.hasPw && !/login|signin|nlogin|auth/i.test(preState.url)) {\n"
+            "  result = { outcome: 'signed_in', finalUrl: preState.url, detail: 'Active authenticated session found in Space.' };\n"
+            "  await task.finish({ keep: [] });\n"
+            "} else if (!preState.hasPw || !preState.hasUser) {\n"
+            "  await task.handOff();\n"
+            "  result = { outcome: 'form_not_found', finalUrl: preState.url, detail: 'Login form selectors not detected; handed off browser Space to user.' };\n"
+            "} else {\n"
+            "  const userSel = 'input[type=\"email\"], input[name=\"session_key\"], input[name=\"username\"], input[id*=\"email\"], input[id*=\"username\"], input[type=\"text\"]';\n"
+            f"  await page.fill(userSel, {email_json});\n"
+            f"  await page.fill('input[type=\"password\"]', {password_json});\n"
+            "  await page.click('button[type=\"submit\"], input[type=\"submit\"], button.loginButton');\n"
+            "  try {\n"
+            "    await page.waitForFunction(() => {\n"
+            "      const txt = document.body ? document.body.innerText : '';\n"
+            "      const pw = document.querySelector('input[type=\"password\"]');\n"
+            "      const err = /wrong password|invalid|incorrect|couldn.?t find|try again|error/i.test(txt);\n"
+            "      const ch = /captcha|challenge|checkpoint|two-step|otp|verify/i.test(txt + ' ' + location.href);\n"
+            "      return !pw || err || ch || !/login|nlogin|signin|auth/i.test(location.href);\n"
+            "    }, undefined, { timeout: 9000 });\n"
+            "  } catch (e) {}\n"
+            "  const postState = await page.evaluate(() => {\n"
+            "    const txt = (document.body ? document.body.innerText : '').slice(0, 2000);\n"
+            "    const pw = document.querySelector('input[type=\"password\"]');\n"
+            "    return { url: location.href, hasPw: Boolean(pw), txt };\n"
+            "  });\n"
+            "  if (isChallenge(postState.txt, postState.url)) {\n"
+            "    await task.handOff();\n"
+            "    result = { outcome: 'challenge_required', finalUrl: postState.url, detail: 'Verification/2FA/CAPTCHA checkpoint reached; complete it in the open ego-browser Space.' };\n"
+            "  } else if (/wrong password|invalid email|invalid username|incorrect password|couldn.?t find|authentication failed/i.test(postState.txt)) {\n"
+            "    await task.finish({ keep: [] });\n"
+            "    result = { outcome: 'invalid_credentials', finalUrl: postState.url, detail: 'Portal rejected the email/password combination.' };\n"
+            "  } else if (!postState.hasPw && !/login|nlogin|signin|auth/i.test(postState.url)) {\n"
+            "    await task.finish({ keep: [] });\n"
+            "    result = { outcome: 'signed_in', finalUrl: postState.url, detail: 'Signed in successfully; session cookies saved in ego-browser Space.' };\n"
+            "  } else {\n"
+            "    await task.handOff();\n"
+            "    result = { outcome: 'manual_check_needed', finalUrl: postState.url, detail: 'Form submitted; inspect open ego-browser Space to confirm sign-in.' };\n"
+            "  }\n"
+            "}\n"
+            "console.log('__AUTH_TEST__' + JSON.stringify(result) + '__AUTH_END__');\n"
+        )
+        try:
+            out = self._run_ego_nodejs(script)
+            parsed: dict[str, Any] = {}
+            if "__AUTH_TEST__" in out and "__AUTH_END__" in out:
+                raw_json = out.split("__AUTH_TEST__", 1)[1].split("__AUTH_END__", 1)[0]
+                parsed = json.loads(raw_json)
+            outcome = str(parsed.get("outcome", "unknown"))
+            ok = outcome == "signed_in"
+            res = {
+                "portal": slug,
+                "ok": ok,
+                "status": outcome,
+                "space": space,
+                "login_url": login_url,
+                "final_url": str(parsed.get("finalUrl", login_url)),
+                "message": str(parsed.get("detail", "Login check completed.")),
+            }
+        except (RuntimeError, json.JSONDecodeError, OSError) as exc:
+            res = {
+                "portal": slug,
+                "ok": False,
+                "status": "error",
+                "space": space,
+                "login_url": login_url,
+                "final_url": "",
+                "message": f"Browser login test error: {exc}",
+            }
+
+        logger.log(
+            "credential_test",
+            step="auth",
+            status="ok" if res["ok"] else "warn",
+            details={"portal": slug, "status": res["status"], "ok": res["ok"]},
+        )
+        return res
 
     def scrape_job(self, url: str, portal: str = "linkedin") -> ScrapedJob:
         assert_permitted("portal-scraper", "scrape_read")

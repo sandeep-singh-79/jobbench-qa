@@ -459,6 +459,14 @@ export default function App() {
                 await api.saveCredentials(portal, email, password);
               }, `Saved local credentials for ${portal} (chmod 600).`)
             }
+            onTestCredentials={async (portal) => {
+              let result: any = null;
+              await runAction(async () => {
+                result = await api.testCredentials(portal);
+                return `${portal} sign-in test [${result.status}]: ${result.message}`;
+              }, `Tested credentials for ${portal}.`);
+              return result;
+            }}
             onDeleteCredentials={(portal) =>
               runAction(async () => {
                 await api.deleteCredentials(portal);

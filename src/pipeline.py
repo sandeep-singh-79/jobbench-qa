@@ -686,7 +686,7 @@ def _extract_portal_and_url(portal_raw: str, url_raw: str = "") -> tuple[str, st
         return "foundit", url
     if "indeed" in portal_clean:
         return "indeed", url
-    return (portal_clean[:32] or "direct_ats"), url
+    return (portal_clean[:64] or "direct_ats"), url
 
 
 def run_pull(
