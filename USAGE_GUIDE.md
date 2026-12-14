@@ -46,7 +46,7 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
 - **Live Pipeline Stage Bar (All Tabs):** Whenever any phase or **Run Full Pipeline** runs, a live progress strip under the top navigation shows the active stage (`Phase A: Discover` → `Approval` → `Phase B1: CV Studio` → `Phase B2: Red-Team` → `Phase C1: Drive & Sheets` → `Phase C2: Prefill`) with a real-time spinner and status badge across whichever tab you are viewing.
 - **Today's Snapshot & Activity Trail:** Tracks roles discovered today, pending human approvals, drafts currently in recruiter review, jobs synced today, and a live **Recent Stage Activity Trail** backed by `GET /api/activity`.
 - **Pipeline Funnel & Analytics:** Shows `Applied`, `Ready to Apply`, `Decision Pending`, `Discarded`, work-mode split (`Remote`, `Gurugram`, `Delhi`, `Noida`), and channel yield.
-- **Provider Health & Token Telemetry:** Displays live provider readiness and token burn broken down by step and tier (`worker` vs. `advisor`).
+- **Provider Health & Budget / Token Burn:** Displays live provider readiness, **Daily & Monthly USD Spend** progress bars (`WITHIN BUDGET` / `SOFT DOWNGRADE ACTIVE` at ≥80% / `HARD CAP REACHED` at 100%), and token/cost burn broken down by step and tier (`worker` vs. `advisor`).
 - **Quick-Run Controls:** Trigger **Run Phase A Discovery** or **Run Full Pipeline (Sample)** with live per-stage progression.
 
 ---
@@ -115,7 +115,7 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
 ### Tab 5 — `Config & Permissions`
 - **Local-Only Portal Credentials Vault:** Add, rotate, or clear local portal logins (`config/credentials.local.yaml`, `chmod 600`).
 - **Add / Configure Scrape Portals:** Add, tune, or delete job portals (`config/config.yaml`).
-- **Review Gate & Runtime Controls:** Adjust `review_threshold`, `max_review_loops`, or toggle `dry_run`.
+- **Review Gate, Budget & Token Management:** Adjust `review_threshold`, `max_review_loops`, `dry_run`, and budget guardrails (`daily_usd_cap`, `monthly_usd_cap`, `max_tokens_per_job`, `soft_downgrade_pct`, `hard_stop_at_cap`), plus inspect **Tier & Per-Stage Model Routing** (`discover` on Flash, `generate`/`review` on Sonnet, `escalate` on Opus).
 - **Least-Privilege Tool Matrix:** Read-only audit view of allowed/denied actions and Hermes `toolsets` per agent role.
 
 ---

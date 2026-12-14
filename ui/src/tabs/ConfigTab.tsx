@@ -26,6 +26,14 @@ export const ConfigTab: React.FC<Props> = ({
   const [maxLoops, setMaxLoops] = useState(2);
   const [dryRun, setDryRun] = useState(false);
 
+  // Budget guardrails state
+  const [budgetEnabled, setBudgetEnabled] = useState(true);
+  const [dailyCap, setDailyCap] = useState(5.0);
+  const [monthlyCap, setMonthlyCap] = useState(50.0);
+  const [maxJobTokens, setMaxJobTokens] = useState(40000);
+  const [softPct, setSoftPct] = useState(80);
+  const [hardStop, setHardStop] = useState(true);
+
   // Local-only credential entry state (never persisted in browser storage)
   const [credPortal, setCredPortal] = useState("linkedin");
   const [credEmail, setCredEmail] = useState("");
@@ -45,6 +53,12 @@ export const ConfigTab: React.FC<Props> = ({
       setThreshold(config.review_gate?.review_threshold ?? 7.0);
       setMaxLoops(config.review_gate?.max_review_loops ?? 2);
       setDryRun(Boolean(config.app?.dry_run));
+      setBudgetEnabled(config.budget?.enabled ?? true);
+      setDailyCap(config.budget?.daily_usd_cap ?? 5.0);
+      setMonthlyCap(config.budget?.monthly_usd_cap ?? 50.0);
+      setMaxJobTokens(config.budget?.max_tokens_per_job ?? 40000);
+      setSoftPct(Math.round((config.budget?.soft_downgrade_pct ?? 0.8) * 100));
+      setHardStop(config.budget?.hard_stop_at_cap ?? true);
     }
   }, [config]);
 
@@ -295,9 +309,9 @@ export const ConfigTab: React.FC<Props> = ({
         </form>
       </div>
 
-      {/* Thresholds Editor */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-        <h3 className="mb-4 text-sm font-semibold text-white">Review Gate & Runtime Controls</h3>
+      {/* Thresholds & Budget Editor */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-5">
+        <h3 className="text-sm font-semibold text-white">Review Gate, Budget & Token Management</h3>
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 text-xs">
           <label className="space-y-1">
             <span className="text-slate-400">Recruiter Review Threshold (/10)</span>
@@ -325,26 +339,106 @@ export const ConfigTab: React.FC<Props> = ({
             <span className="text-slate-300">Enable Dry-Run Mock Mode</span>
           </label>
         </div>
+
+        <div className="grid grid-cols-1 gap-4 border-t border-slate-800 pt-4 sm:grid-cols-3 lg:grid-cols-6 text-xs">
+          <label className="flex items-center gap-2 pt-4">
+            <input
+              type="checkbox"
+              checked={budgetEnabled}
+              onChange={(e) => setBudgetEnabled(e.target.checked)}
+            />
+            <span className="text-slate-300">Enforce Budget</span>
+          </label>
+          <label className="space-y-1">
+            <span className="text-slate-400">Daily USD Cap ($)</span>
+            <input
+              type="number"
+              step="0.5"
+              min={0}
+              value={dailyCap}
+              onChange={(e) => setDailyCap(Number(e.target.value))}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-slate-400">Monthly USD Cap ($)</span>
+            <input
+              type="number"
+              step="1"
+              min={0}
+              value={monthlyCap}
+              onChange={(e) => setMonthlyCap(Number(e.target.value))}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-slate-400">Max Tokens / Job</span>
+            <input
+              type="number"
+              step="1000"
+              min={1000}
+              value={maxJobTokens}
+              onChange={(e) => setMaxJobTokens(Number(e.target.value))}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-slate-400">Soft Downgrade (%)</span>
+            <input
+              type="number"
+              min={10}
+              max={100}
+              value={softPct}
+              onChange={(e) => setSoftPct(Number(e.target.value))}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+            />
+          </label>
+          <label className="flex items-center gap-2 pt-4">
+            <input type="checkbox" checked={hardStop} onChange={(e) => setHardStop(e.target.checked)} />
+            <span className="text-slate-300">Hard Stop at 100%</span>
+          </label>
+        </div>
+
         <button
           onClick={() =>
-            onSaveThresholds({ review_threshold: threshold, max_review_loops: maxLoops, dry_run: dryRun })
+            onSaveThresholds({
+              review_threshold: threshold,
+              max_review_loops: maxLoops,
+              dry_run: dryRun,
+              budget_enabled: budgetEnabled,
+              daily_usd_cap: dailyCap,
+              monthly_usd_cap: monthlyCap,
+              max_tokens_per_job: maxJobTokens,
+              soft_downgrade_pct: Math.min(1, Math.max(0.1, softPct / 100)),
+              hard_stop_at_cap: hardStop,
+            })
           }
           disabled={busy}
-          className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+          className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
         >
-          <Save className="h-3.5 w-3.5" /> Save Thresholds to config.yaml
+          <Save className="h-3.5 w-3.5" /> Save Controls to config.yaml
         </button>
       </div>
 
-      {/* Tier Routing */}
+      {/* Tier & Per-Stage Model Routing */}
       <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 text-xs space-y-3">
-        <h3 className="text-sm font-semibold text-white">Tier Routing & Fallback Chains</h3>
+        <h3 className="text-sm font-semibold text-white">Tier & Per-Stage Model Routing</h3>
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           {Object.entries(config.tiers || {}).map(([tier, tcfg]: [string, any]) => (
             <div key={tier} className="rounded-lg bg-slate-950/70 p-3">
               <div className="font-semibold uppercase text-indigo-400">{tier}</div>
               <div className="mt-1 text-white">Primary: {tcfg.primary}</div>
               <div className="mt-1 text-slate-400">Fallbacks: {(tcfg.fallback_chain || []).join(" → ")}</div>
+            </div>
+          ))}
+        </div>
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+          {Object.entries(config.steps || {}).map(([step, scfg]: [string, any]) => (
+            <div key={step} className="rounded-lg bg-slate-950/70 p-2.5">
+              <div className="font-mono font-semibold text-white">{step}</div>
+              <div className="text-slate-400">Tier: {scfg.tier}</div>
+              <div className="truncate text-sky-300">{scfg.primary || "(tier default)"}</div>
+              <div className="text-[11px] text-slate-500">max_tokens: {scfg.max_tokens}</div>
             </div>
           ))}
         </div>

@@ -122,6 +122,8 @@ class StateDB:
                     fallback_from TEXT DEFAULT '',
                     input_tokens INTEGER DEFAULT 0,
                     output_tokens INTEGER DEFAULT 0,
+                    cost_usd REAL DEFAULT 0.0,
+                    budget_downgraded INTEGER DEFAULT 0,
                     latency_ms INTEGER DEFAULT 0,
                     status TEXT NOT NULL,
                     error_reason TEXT DEFAULT '',
@@ -129,6 +131,14 @@ class StateDB:
                 );
                 """
             )
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(token_telemetry)").fetchall()
+            }
+            if "cost_usd" not in cols:
+                conn.execute("ALTER TABLE token_telemetry ADD COLUMN cost_usd REAL DEFAULT 0.0;")
+            if "budget_downgraded" not in cols:
+                conn.execute("ALTER TABLE token_telemetry ADD COLUMN budget_downgraded INTEGER DEFAULT 0;")
 
     def find_duplicate(
         self, company: str, title: str, external_id: str = "", url: str = ""
@@ -346,6 +356,8 @@ class StateDB:
         status: str,
         fallback_used: bool = False,
         fallback_from: str = "",
+        cost_usd: float = 0.0,
+        budget_downgraded: bool = False,
         latency_ms: int = 0,
         error_reason: str = "",
         job_id: int | None = None,
@@ -355,8 +367,9 @@ class StateDB:
                 """
                 INSERT INTO token_telemetry (
                     job_id, step, tier, provider, model, fallback_used, fallback_from,
-                    input_tokens, output_tokens, latency_ms, status, error_reason, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    input_tokens, output_tokens, cost_usd, budget_downgraded,
+                    latency_ms, status, error_reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
@@ -368,12 +381,76 @@ class StateDB:
                     fallback_from,
                     input_tokens,
                     output_tokens,
+                    round(float(cost_usd), 6),
+                    int(budget_downgraded),
                     latency_ms,
                     status,
                     error_reason,
                     utc_now_iso(),
                 ),
             )
+
+    def get_job_token_usage(self, job_id: int) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens,
+                    COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+                FROM token_telemetry WHERE job_id = ?
+                """,
+                (job_id,),
+            ).fetchone()
+            return {
+                "tokens": int(row["tokens"]) if row else 0,
+                "cost_usd": round(float(row["cost_usd"]), 6) if row else 0.0,
+            }
+
+    def get_budget_status(self, budget_cfg: Any) -> dict[str, Any]:
+        today_prefix = today_date_str()
+        month_prefix = today_prefix[:7]
+        with self._connect() as conn:
+            t_row = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens,
+                    COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+                FROM token_telemetry WHERE created_at LIKE ?
+                """,
+                (f"{today_prefix}%",),
+            ).fetchone()
+            m_row = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens,
+                    COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+                FROM token_telemetry WHERE created_at LIKE ?
+                """,
+                (f"{month_prefix}%",),
+            ).fetchone()
+        today_usd = round(float(t_row["cost_usd"]), 4) if t_row else 0.0
+        month_usd = round(float(m_row["cost_usd"]), 4) if m_row else 0.0
+        daily_cap = max(0.0001, float(budget_cfg.daily_usd_cap))
+        monthly_cap = max(0.0001, float(budget_cfg.monthly_usd_cap))
+        daily_pct = today_usd / daily_cap if budget_cfg.daily_usd_cap > 0 else 1.0
+        monthly_pct = month_usd / monthly_cap if budget_cfg.monthly_usd_cap > 0 else 1.0
+        max_ratio = max(daily_pct, monthly_pct)
+        return {
+            "enabled": bool(budget_cfg.enabled),
+            "today_usd": today_usd,
+            "month_usd": month_usd,
+            "today_tokens": int(t_row["tokens"]) if t_row else 0,
+            "month_tokens": int(m_row["tokens"]) if m_row else 0,
+            "daily_usd_cap": float(budget_cfg.daily_usd_cap),
+            "monthly_usd_cap": float(budget_cfg.monthly_usd_cap),
+            "max_tokens_per_job": int(budget_cfg.max_tokens_per_job),
+            "soft_downgrade_pct": float(budget_cfg.soft_downgrade_pct),
+            "hard_stop_at_cap": bool(budget_cfg.hard_stop_at_cap),
+            "daily_pct": round(daily_pct * 100.0, 1),
+            "monthly_pct": round(monthly_pct * 100.0, 1),
+            "soft_downgrade_active": bool(budget_cfg.enabled and max_ratio >= float(budget_cfg.soft_downgrade_pct)),
+            "hard_cap_reached": bool(budget_cfg.enabled and budget_cfg.hard_stop_at_cap and max_ratio >= 1.0),
+        }
 
     def get_telemetry_summary(self) -> dict[str, Any]:
         today_prefix = today_date_str()
@@ -384,6 +461,8 @@ class StateDB:
                     COUNT(*) AS calls,
                     COALESCE(SUM(input_tokens), 0) AS input_tokens,
                     COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                    COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
+                    COALESCE(SUM(budget_downgraded), 0) AS downgraded_calls,
                     COALESCE(SUM(fallback_used), 0) AS fallback_triggers
                 FROM token_telemetry
                 """
@@ -394,6 +473,8 @@ class StateDB:
                     COUNT(*) AS calls,
                     COALESCE(SUM(input_tokens), 0) AS input_tokens,
                     COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                    COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
+                    COALESCE(SUM(budget_downgraded), 0) AS downgraded_calls,
                     COALESCE(SUM(fallback_used), 0) AS fallback_triggers
                 FROM token_telemetry WHERE created_at LIKE ?
                 """,
@@ -407,6 +488,7 @@ class StateDB:
                         COUNT(*) AS calls,
                         COALESCE(SUM(input_tokens), 0) AS input_tokens,
                         COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                        COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
                         COALESCE(SUM(fallback_used), 0) AS fallback_triggers
                     FROM token_telemetry GROUP BY step, tier ORDER BY step
                     """

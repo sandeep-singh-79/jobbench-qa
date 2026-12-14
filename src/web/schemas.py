@@ -36,6 +36,12 @@ class ConfigUpdateRequest(BaseModel):
     borderline_fit_min: float | None = Field(default=None, ge=0.0, le=10.0)
     borderline_fit_max: float | None = Field(default=None, ge=0.0, le=10.0)
     review_score_below: float | None = Field(default=None, ge=0.0, le=10.0)
+    budget_enabled: bool | None = None
+    daily_usd_cap: float | None = Field(default=None, ge=0.0, le=10000.0)
+    monthly_usd_cap: float | None = Field(default=None, ge=0.0, le=100000.0)
+    max_tokens_per_job: int | None = Field(default=None, ge=1000, le=1000000)
+    soft_downgrade_pct: float | None = Field(default=None, ge=0.1, le=1.0)
+    hard_stop_at_cap: bool | None = None
 
 
 class PortalCredentialsRequest(BaseModel):

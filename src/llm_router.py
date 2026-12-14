@@ -12,8 +12,31 @@ from typing import Any
 
 import httpx
 
-from src.config import AppConfig, ProviderConfig, load_env_dict
+from src.config import AppConfig, BudgetConfig, ProviderConfig, load_env_dict
 from src.state_db import StateDB
+
+
+class BudgetExceededError(RuntimeError):
+    """Raised when daily/monthly USD budget cap or per-job token limit is reached."""
+
+
+def estimate_cost_usd(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    budget_cfg: BudgetConfig,
+) -> float:
+    """Estimate USD spend for a call using configured pricing_per_1m_usd."""
+    if model.startswith("mock"):
+        return 0.0
+    pricing = budget_cfg.pricing_per_1m_usd
+    price = pricing.get(model)
+    if price is None and "/" in model:
+        short = model.split("/", 1)[1]
+        price = pricing.get(short)
+    in_rate = price.input if price is not None else 1.0
+    out_rate = price.output if price is not None else 3.0
+    return round(((input_tokens * in_rate) + (output_tokens * out_rate)) / 1_000_000.0, 6)
 
 
 def parse_llm_json(raw: str, default: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -53,6 +76,8 @@ class LLMResult:
     output_tokens: int
     fallback_used: bool
     fallback_from: str = ""
+    cost_usd: float = 0.0
+    budget_downgraded: bool = False
     latency_ms: int = 0
 
 
@@ -196,8 +221,10 @@ class LLMRouter:
         latency: int,
         fallback_used: bool = False,
         fallback_from: str = "",
+        budget_downgraded: bool = False,
         job_id: int | None = None,
     ) -> LLMResult:
+        cost = estimate_cost_usd(model, in_tok, out_tok, self.cfg.budget)
         if self.db is not None:
             self.db.log_telemetry(
                 step=step,
@@ -209,6 +236,8 @@ class LLMRouter:
                 status="ok",
                 fallback_used=fallback_used,
                 fallback_from=fallback_from,
+                cost_usd=cost,
+                budget_downgraded=budget_downgraded,
                 latency_ms=latency,
                 job_id=job_id,
             )
@@ -221,8 +250,39 @@ class LLMRouter:
             output_tokens=out_tok,
             fallback_used=fallback_used,
             fallback_from=fallback_from,
+            cost_usd=cost,
+            budget_downgraded=budget_downgraded,
             latency_ms=latency,
         )
+
+    def _apply_budget_policy(
+        self,
+        step: str,
+        tier: str,
+        chain: list[str],
+        job_id: int | None,
+    ) -> tuple[list[str], bool]:
+        """Enforce hard caps and soft-downgrade policy before dispatching LLM calls."""
+        if self.db is None or not self.cfg.budget.enabled:
+            return chain, False
+
+        status = self.db.get_budget_status(self.cfg.budget)
+        if status["hard_cap_reached"]:
+            raise BudgetExceededError(
+                f"Budget hard cap reached (today=${status['today_usd']:.2f}/${status['daily_usd_cap']:.2f}, "
+                f"month=${status['month_usd']:.2f}/${status['monthly_usd_cap']:.2f})."
+            )
+        if job_id is not None and self.cfg.budget.max_tokens_per_job > 0:
+            usage = self.db.get_job_token_usage(job_id)
+            if usage["tokens"] >= self.cfg.budget.max_tokens_per_job:
+                raise BudgetExceededError(
+                    f"Per-job token cap reached for job #{job_id} ({usage['tokens']}/{self.cfg.budget.max_tokens_per_job})."
+                )
+        if status["soft_downgrade_active"]:
+            downgrade_chain = [self.cfg.budget.downgrade_model, *self.cfg.budget.downgrade_fallback_chain]
+            deduped = [m for i, m in enumerate(downgrade_chain) if m and m not in downgrade_chain[:i]]
+            return deduped or chain, True
+        return chain, False
 
     def complete(
         self,
@@ -232,6 +292,7 @@ class LLMRouter:
         job_id: int | None = None,
     ) -> LLMResult:
         tier, chain, max_tokens, temperature = self.resolve_chain(step=step, tier_override=tier_override)
+        chain, budget_downgraded = self._apply_budget_policy(step=step, tier=tier, chain=chain, job_id=job_id)
 
         if self.dry_run:
             t0 = time.perf_counter()
@@ -246,6 +307,7 @@ class LLMRouter:
                 in_tok=in_tok,
                 out_tok=out_tok,
                 latency=latency,
+                budget_downgraded=budget_downgraded,
                 job_id=job_id,
             )
 
@@ -273,6 +335,7 @@ class LLMRouter:
                     latency=latency,
                     fallback_used=idx > 0,
                     fallback_from=primary_ref if idx > 0 else "",
+                    budget_downgraded=budget_downgraded,
                     job_id=job_id,
                 )
 
@@ -312,30 +375,19 @@ class LLMRouter:
                         api_key=api_key,
                     )
                 latency = int((time.perf_counter() - t0) * 1000)
-                if self.db is not None:
-                    self.db.log_telemetry(
-                        step=step,
-                        tier=tier,
-                        provider=prov_name,
-                        model=model_id,
-                        input_tokens=in_tok,
-                        output_tokens=out_tok,
-                        status="ok",
-                        fallback_used=idx > 0,
-                        fallback_from=primary_ref if idx > 0 else "",
-                        latency_ms=latency,
-                        job_id=job_id,
-                    )
-                return LLMResult(
-                    content=text,
+                return self._record_success(
+                    step=step,
+                    tier=tier,
                     provider=prov_name,
                     model=model_id,
-                    tier=tier,
-                    input_tokens=in_tok,
-                    output_tokens=out_tok,
+                    text=text,
+                    in_tok=in_tok,
+                    out_tok=out_tok,
+                    latency=latency,
                     fallback_used=idx > 0,
                     fallback_from=primary_ref if idx > 0 else "",
-                    latency_ms=latency,
+                    budget_downgraded=budget_downgraded,
+                    job_id=job_id,
                 )
             except (httpx.HTTPError, TimeoutError, ValueError, KeyError, RuntimeError) as exc:
                 latency = int((time.perf_counter() - t0) * 1000)

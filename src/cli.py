@@ -76,6 +76,11 @@ def doctor(
     console.print(f"Worker Primary: [cyan]{cfg.tiers['worker'].primary}[/cyan]")
     console.print(f"Worker Fallbacks: {cfg.tiers['worker'].fallback_chain}")
     console.print(f"Advisor Primary: [cyan]{cfg.tiers['advisor'].primary}[/cyan]")
+    console.print(
+        f"Budget Guardrail: {'ENABLED' if cfg.budget.enabled else 'DISABLED'} "
+        f"(daily=${cfg.budget.daily_usd_cap:.2f}, monthly=${cfg.budget.monthly_usd_cap:.2f}, "
+        f"soft_downgrade={int(cfg.budget.soft_downgrade_pct * 100)}%)"
+    )
     console.print(f"ego-lite installed: {'YES' if EgoLiteScraper.is_available() else 'NO (fallback/dry-run available)'}")
 
 

@@ -27,6 +27,7 @@ export const DashboardTab: React.FC<Props> = ({
   const telemetry = dashboard.telemetry || {};
   const providers = dashboard.providers || {};
   const setup = dashboard.setup_checklist || {};
+  const budget = dashboard.budget || {};
   const cum = telemetry.cumulative || {};
   const todayTok = telemetry.today || {};
 
@@ -225,7 +226,71 @@ export const DashboardTab: React.FC<Props> = ({
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-          <h3 className="mb-3 text-sm font-semibold text-white">Token Burn & Fallback Telemetry</h3>
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-white">Budget, Spend & Token Burn</h3>
+            <span
+              className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
+                budget.hard_cap_reached
+                  ? "bg-rose-950 text-rose-300"
+                  : budget.soft_downgrade_active
+                    ? "bg-amber-950 text-amber-300"
+                    : "bg-emerald-950 text-emerald-300"
+              }`}
+            >
+              {budget.hard_cap_reached
+                ? "HARD CAP REACHED"
+                : budget.soft_downgrade_active
+                  ? "SOFT DOWNGRADE ACTIVE"
+                  : budget.enabled
+                    ? "WITHIN BUDGET"
+                    : "BUDGET OFF"}
+            </span>
+          </div>
+
+          {/* Daily & Monthly USD Caps */}
+          <div className="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-2 text-xs">
+            <div className="rounded-lg bg-slate-950/70 p-3">
+              <div className="flex justify-between text-slate-400">
+                <span>Daily Spend</span>
+                <span className="font-mono text-white">
+                  ${Number(budget.today_usd || 0).toFixed(4)} / ${Number(budget.daily_usd_cap || 0).toFixed(2)}
+                </span>
+              </div>
+              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className={`h-full ${
+                    (budget.daily_pct || 0) >= 100
+                      ? "bg-rose-500"
+                      : (budget.daily_pct || 0) >= (budget.soft_downgrade_pct || 0.8) * 100
+                        ? "bg-amber-500"
+                        : "bg-emerald-500"
+                  }`}
+                  style={{ width: `${Math.min(100, budget.daily_pct || 0)}%` }}
+                />
+              </div>
+            </div>
+            <div className="rounded-lg bg-slate-950/70 p-3">
+              <div className="flex justify-between text-slate-400">
+                <span>Monthly Spend</span>
+                <span className="font-mono text-white">
+                  ${Number(budget.month_usd || 0).toFixed(4)} / ${Number(budget.monthly_usd_cap || 0).toFixed(2)}
+                </span>
+              </div>
+              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className={`h-full ${
+                    (budget.monthly_pct || 0) >= 100
+                      ? "bg-rose-500"
+                      : (budget.monthly_pct || 0) >= (budget.soft_downgrade_pct || 0.8) * 100
+                        ? "bg-amber-500"
+                        : "bg-indigo-500"
+                  }`}
+                  style={{ width: `${Math.min(100, budget.monthly_pct || 0)}%` }}
+                />
+              </div>
+            </div>
+          </div>
+
           <div className="mb-4 grid grid-cols-3 gap-3 text-xs">
             <div className="rounded-lg bg-slate-950/70 p-3">
               <div className="text-slate-400">Today Tokens</div>
@@ -240,9 +305,9 @@ export const DashboardTab: React.FC<Props> = ({
               </div>
             </div>
             <div className="rounded-lg bg-slate-950/70 p-3">
-              <div className="text-slate-400">Fallback Triggers</div>
+              <div className="text-slate-400">Fallbacks / Downgrades</div>
               <div className="mt-1 font-mono text-base font-bold text-amber-400">
-                {cum.fallback_triggers || 0}
+                {cum.fallback_triggers || 0} / {cum.downgraded_calls || 0}
               </div>
             </div>
           </div>
@@ -253,7 +318,7 @@ export const DashboardTab: React.FC<Props> = ({
                   {row.step} <span className="text-indigo-400">({row.tier})</span>
                 </span>
                 <span className="font-mono text-slate-200">
-                  {row.input_tokens} in / {row.output_tokens} out
+                  {row.input_tokens} in / {row.output_tokens} out • ${Number(row.cost_usd || 0).toFixed(4)}
                 </span>
               </div>
             ))}

@@ -31,6 +31,7 @@ from src.docx_engine import (
     read_docx_text,
     resolve_master_cv_path,
 )
+from src.llm_router import BudgetExceededError
 from src.permissions import PermissionDeniedError, get_permission_matrix
 from src.pipeline import (
     RuntimeContext,
@@ -101,6 +102,7 @@ def create_app(
             "today": ctx.db.get_today_snapshot(),
             "funnel": ctx.db.get_funnel_metrics(),
             "telemetry": ctx.db.get_telemetry_summary(),
+            "budget": ctx.db.get_budget_status(ctx.cfg.budget),
             "providers": providers,
             "portal_credentials": creds,
             "dry_run": ctx.cfg.app.dry_run,
@@ -175,6 +177,8 @@ def create_app(
                 company=req.company,
                 location=req.location,
             )
+        except BudgetExceededError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -205,6 +209,8 @@ def create_app(
             ctx.db.update_job_fields(job_id, archetype=req.archetype)
         try:
             return run_generate(job_id=job_id, cfg=ctx.cfg, db=ctx.db, router=ctx.router, drive=ctx.drive)
+        except BudgetExceededError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -220,6 +226,8 @@ def create_app(
                 auto_revise=req.auto_revise if req else True,
                 drive=ctx.drive,
             )
+        except BudgetExceededError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -288,6 +296,18 @@ def create_app(
             cfg.escalation.borderline_fit_max = req.borderline_fit_max
         if req.review_score_below is not None:
             cfg.escalation.review_score_below = req.review_score_below
+        if req.budget_enabled is not None:
+            cfg.budget.enabled = req.budget_enabled
+        if req.daily_usd_cap is not None:
+            cfg.budget.daily_usd_cap = req.daily_usd_cap
+        if req.monthly_usd_cap is not None:
+            cfg.budget.monthly_usd_cap = req.monthly_usd_cap
+        if req.max_tokens_per_job is not None:
+            cfg.budget.max_tokens_per_job = req.max_tokens_per_job
+        if req.soft_downgrade_pct is not None:
+            cfg.budget.soft_downgrade_pct = req.soft_downgrade_pct
+        if req.hard_stop_at_cap is not None:
+            cfg.budget.hard_stop_at_cap = req.hard_stop_at_cap
 
         target = config_path or DEFAULT_CONFIG_PATH
         target.parent.mkdir(parents=True, exist_ok=True)

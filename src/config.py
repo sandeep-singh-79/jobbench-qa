@@ -49,6 +49,39 @@ class EscalationConfig(BaseModel):
     review_score_below: float = 7.0
 
 
+class ModelPrice(BaseModel):
+    input: float = 1.0
+    output: float = 3.0
+
+
+class BudgetConfig(BaseModel):
+    enabled: bool = True
+    daily_usd_cap: float = 5.0
+    monthly_usd_cap: float = 50.0
+    max_tokens_per_job: int = 40000
+    soft_downgrade_pct: float = 0.80
+    downgrade_model: str = "9router/ag/gemini-3.8-flash"
+    downgrade_fallback_chain: list[str] = Field(
+        default_factory=lambda: ["gemini/gemini-2.5-flash", "openai/gpt-4.1-mini"]
+    )
+    hard_stop_at_cap: bool = True
+    pricing_per_1m_usd: dict[str, ModelPrice] = Field(
+        default_factory=lambda: {
+            "ag/gemini-3.8-flash": ModelPrice(input=0.15, output=0.60),
+            "gemini-2.5-flash": ModelPrice(input=0.15, output=0.60),
+            "gpt-4.1-mini": ModelPrice(input=0.40, output=1.60),
+            "ag/claude-sonnet-4-6": ModelPrice(input=3.00, output=15.00),
+            "claude-sonnet-4-6": ModelPrice(input=3.00, output=15.00),
+            "ag/claude-opus-4-6-thinking": ModelPrice(input=15.00, output=75.00),
+            "claude-opus-4-6": ModelPrice(input=15.00, output=75.00),
+            "gemini-2.5-pro": ModelPrice(input=1.25, output=10.00),
+            "o3": ModelPrice(input=10.00, output=40.00),
+            "mock-worker": ModelPrice(input=0.0, output=0.0),
+            "mock-advisor": ModelPrice(input=0.0, output=0.0),
+        }
+    )
+
+
 class ReviewGateConfig(BaseModel):
     review_threshold: float = 7.0
     max_review_loops: int = 2
@@ -146,6 +179,7 @@ class AppConfig(BaseModel):
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     tiers: dict[str, TierConfig] = Field(default_factory=dict)
     steps: dict[str, StepOverrideConfig] = Field(default_factory=dict)
+    budget: BudgetConfig = Field(default_factory=BudgetConfig)
     escalation: EscalationConfig = Field(default_factory=EscalationConfig)
     review_gate: ReviewGateConfig = Field(default_factory=ReviewGateConfig)
     candidate: CandidateConfig = Field(default_factory=CandidateConfig)
