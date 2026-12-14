@@ -86,7 +86,10 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
 ---
 
 ### Tab 3 — `Phase B2: Recruiter Red-Team Gate`
-1. If a job's `.docx` CV and Cover Letter were previously uploaded to Google Drive (`job_applications/<YYYY-MM-DD>/<Company>/`), click **Fetch Docs from Drive** — or just run the gate directly and it will auto-download them into `staging/` first.
+1. **Syncing Externally Created / Regenerated Docs from Google Drive:**
+   - **Tab 0 → Pull Google Drive Data** only pulls Google Sheets metadata (`Tracker` & `QA Leadership Reports`), Master Prompt, and Master CV — it does **not** pull per-job `.docx` files from `job_applications/`.
+   - Whenever you create or **regenerate** a CV or Cover Letter directly on Google Drive (`job_applications/<YYYY-MM-DD>/<Company>/`), first ensure older superseded `.docx` versions are removed from that Drive folder, then select the job in **Tab 3** and click **Fetch Docs from Drive** (`POST /api/jobs/{id}/fetch-drive-docs`) to overwrite local `staging/` with the newest Drive copies.
+   - Always click **Fetch Docs from Drive** *before* reviewing or clicking **Confirm Submitted (Mark Applied)** — otherwise Phase C sync (`run_sync`) would upload stale local `staging/` copies back to Drive.
 2. Keep **Audit-Only (Preserve Drive/CV)** checked to review existing Drive/Gemini documents without overwriting them or triggering Loop 2 regeneration/sync, or uncheck it to run the full auto-revise & sync loop (CLI: `.venv/bin/python -m src.cli review --job-id 1 [--audit-only]`):
    ```bash
    .venv/bin/python -m src.cli review --job-id 1 --audit-only
@@ -107,11 +110,12 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
    - When `sync_reports_workbook: true` is enabled, also updates **`QA Leadership Job Reports - 2026`**:
      - Mirrors the matching row into **`Tracker Sync!A1:H250`**.
      - Ensures today's daily tab (`Dec 14, 2026`, copying headers from `Report Template` if new) exists and upserts columns `A:H` while preserving the live `INDEX/FILTER` lookup formula in Column `I` and keeping all `Dashboard` charts intact.
-2. **Launch `ego-lite` Prefill Helper:**
+2. **Launch `ego-lite` Prefill Helper (or Manual Apply Fallback):**
    - Click **Launch ego-lite Prefill (Pause Before Submit)** (or run `.venv/bin/python -m src.cli prefill --job-id 1`).
    - Opens an isolated `ego-browser` TaskSpace, navigates to the application URL, attaches your staged `.docx` CV if a file input exists, and hands control off to you **before** clicking `Submit` (`allow_submit: false` is hard-blocked).
+   - **Manual Apply Fallback (Cloudflare / Anti-Bot / Multi-Step Search URLs):** If a portal sits behind Cloudflare/bot verification or needs manual login/LinkedIn sign-in, apply directly in your browser using the local `.docx` files already fetched into `staging/<YYYY-MM-DD>/<Company>/` (no separate Drive download needed once fetched).
 3. **Confirm Submission:**
-   - After manually clicking Submit on the portal, click **Confirm Submitted (Mark Applied)** to update SQLite funnel metrics and automatically update the status to `Applied` in both `Job Application Tracker - 2026` and `QA Leadership Job Reports - 2026`.
+   - After manually clicking Submit on the portal, click **Confirm Submitted (Mark Applied)** to update SQLite funnel metrics and automatically update the status to `Applied` in both `Job Application Tracker - 2026` and `QA Leadership Job Reports - 2026` (ensure **Fetch Docs from Drive** was run first if your `.docx` files were regenerated externally on Drive).
 
 ---
 
