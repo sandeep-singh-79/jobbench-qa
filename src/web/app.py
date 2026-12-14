@@ -39,9 +39,13 @@ from src.permissions import PermissionDeniedError, get_permission_matrix
 from src.pipeline import (
     RuntimeContext,
     build_runtime,
+    compute_daily_lookback_hours,
+    run_daily_scan,
     run_discover,
+    run_discover_batch,
     run_fetch_job_details,
     run_generate,
+    run_log_surfaced_to_reports,
     run_prefill,
     run_pull,
     run_review,
@@ -51,10 +55,13 @@ from src.scrapers.base import validate_scrape_target
 from src.scrapers.ego_lite import EgoLiteScraper
 from src.telemetry_logger import get_subtask_logger, serialize_records
 from src.web.schemas import (
+    BatchDiscoverRequest,
     ConfigUpdateRequest,
+    DailyScanRequest,
     DecisionRequest,
     DiscoverRequest,
     GenerateRequest,
+    LogReportsRequest,
     PortalCredentialsRequest,
     PortalUpsertRequest,
     ProviderKeyRequest,
@@ -106,6 +113,7 @@ def create_app(
             if (name in ctx.cfg.portals and ctx.cfg.portals[name].auth_mode != "public")
             and (st["email_status"] != "SET" or st["password_status"] != "SET")
         ]
+        lookback_hours, window_label = compute_daily_lookback_hours(ctx.cfg.app.timezone)
         return {
             "today": ctx.db.get_today_snapshot(),
             "funnel": ctx.db.get_funnel_metrics(),
@@ -114,6 +122,10 @@ def create_app(
             "providers": providers,
             "portal_credentials": creds,
             "dry_run": ctx.cfg.app.dry_run,
+            "daily_schedule": {
+                "lookback_hours": lookback_hours,
+                "window_label": window_label,
+            },
             "setup_checklist": {
                 "providers_ready": any(p.get("ready") for k, p in providers.items() if k != "mock"),
                 "master_cv_ready": master_cv_exists,
@@ -265,6 +277,58 @@ def create_app(
                 title=req.title,
                 company=req.company,
                 location=req.location,
+            )
+        except BudgetExceededError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/jobs/discover-batch")
+    def api_discover_batch(req: BatchDiscoverRequest) -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            return run_discover_batch(
+                raw_findings=req.raw_findings,
+                cfg=ctx.cfg,
+                db=ctx.db,
+                router=ctx.router,
+                drive=ctx.drive,
+                log_to_reports=req.log_to_reports,
+            )
+        except BudgetExceededError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/jobs/log-reports")
+    def api_log_surfaced_reports(req: LogReportsRequest | None = None) -> dict[str, Any]:
+        ctx = get_ctx()
+        body = req or LogReportsRequest()
+        try:
+            return run_log_surfaced_to_reports(
+                cfg=ctx.cfg,
+                db=ctx.db,
+                drive=ctx.drive,
+                job_ids=body.job_ids,
+                limit=body.limit,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/pipeline/daily-scan")
+    def api_daily_scan(req: DailyScanRequest | None = None) -> dict[str, Any]:
+        ctx = get_ctx()
+        body = req or DailyScanRequest()
+        try:
+            return run_daily_scan(
+                cfg=ctx.cfg,
+                db=ctx.db,
+                router=ctx.router,
+                drive=ctx.drive,
+                lookback_hours=body.lookback_hours,
+                portal_names=body.portals,
+                log_to_reports=body.log_to_reports,
+                max_per_portal=body.max_per_portal,
             )
         except BudgetExceededError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc

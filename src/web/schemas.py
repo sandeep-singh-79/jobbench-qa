@@ -16,6 +16,23 @@ class DiscoverRequest(BaseModel):
     location: str | None = None
 
 
+class BatchDiscoverRequest(BaseModel):
+    raw_findings: str = Field(min_length=1, max_length=64000)
+    log_to_reports: bool = False
+
+
+class LogReportsRequest(BaseModel):
+    job_ids: list[int] | None = None
+    limit: int = Field(default=25, ge=1, le=100)
+
+
+class DailyScanRequest(BaseModel):
+    lookback_hours: int | None = Field(default=None, ge=1, le=240)
+    portals: list[str] | None = None
+    log_to_reports: bool = False
+    max_per_portal: int = Field(default=4, ge=1, le=15)
+
+
 class DecisionRequest(BaseModel):
     action: Literal["approve", "hold", "discard", "mark_applied"]
 

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Optional macOS LaunchAgent to run unified weekday 9:30 AM multi-portal scan
+  (Monday automatically uses 72h weekend lookback back to Friday 9:30 AM; Tue-Fri use 48h).
+  Replace /ABSOLUTE/PATH/TO/hermes-job-ops with your local repo path and copy to:
+    ~/Library/LaunchAgents/com.hermes.jobops.dailyscan.plist
+  Load with: launchctl load ~/Library/LaunchAgents/com.hermes.jobops.dailyscan.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.hermes.jobops.dailyscan</string>
+  <key>WorkingDirectory</key>
+  <string>/ABSOLUTE/PATH/TO/hermes-job-ops</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/ABSOLUTE/PATH/TO/hermes-job-ops/.venv/bin/python</string>
+    <string>-m</string>
+    <string>src.cli</string>
+    <string>daily-scan</string>
+    <string>--log-reports</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict><key>Weekday</key><integer>1</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>2</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>3</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>4</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>5</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>30</integer></dict>
+  </array>
+  <key>StandardOutPath</key>
+  <string>/tmp/hermes-job-ops-dailyscan.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/hermes-job-ops-dailyscan.err.log</string>
+</dict>
+</plist>

@@ -165,6 +165,7 @@ class StateDB:
                     work_mode TEXT DEFAULT 'Unknown',
                     salary TEXT DEFAULT 'Undisclosed',
                     posted_date TEXT DEFAULT '',
+                    discovery_date TEXT DEFAULT '',
                     expiry_date TEXT DEFAULT '',
                     jd_text TEXT DEFAULT '',
                     jd_hash TEXT DEFAULT '',
@@ -238,6 +239,8 @@ class StateDB:
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(jobs)").fetchall()
             }
+            if "discovery_date" not in job_cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN discovery_date TEXT DEFAULT '';")
             if "expiry_date" not in job_cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN expiry_date TEXT DEFAULT '';")
             cols = {
@@ -268,6 +271,7 @@ class StateDB:
         dedup_key = payload.get("dedup_key") or make_dedup_key(company, title, external_id, url)
         jd_text = str(payload.get("jd_text", ""))
         posted_date = str(payload.get("posted_date", today_date_str()))
+        discovery_date = str(payload.get("discovery_date") or "").strip()
         expiry_date = str(payload.get("expiry_date") or _extract_expiry_date(posted_date, jd_text))
         jd_hash = hashlib.sha256(jd_text.encode("utf-8")).hexdigest()[:16] if jd_text else ""
         now = utc_now_iso()
@@ -285,6 +289,7 @@ class StateDB:
                         ats_collision_flag = ?,
                         ats_notes = ?,
                         verdict = ?,
+                        discovery_date = CASE WHEN ? != '' THEN ? ELSE discovery_date END,
                         expiry_date = CASE WHEN ? != '' THEN ? ELSE expiry_date END,
                         updated_at = ?
                     WHERE id = ?
@@ -297,6 +302,8 @@ class StateDB:
                         int(bool(payload.get("ats_collision_flag", False))),
                         str(payload.get("ats_notes", "")),
                         payload.get("verdict", "Hold"),
+                        discovery_date,
+                        discovery_date,
                         expiry_date,
                         expiry_date,
                         now,
@@ -309,11 +316,11 @@ class StateDB:
                 """
                 INSERT INTO jobs (
                     dedup_key, external_id, portal, url, title, company, location,
-                    work_mode, salary, posted_date, expiry_date, jd_text, jd_hash,
+                    work_mode, salary, posted_date, discovery_date, expiry_date, jd_text, jd_hash,
                     verification_status, fit_score, fit_breakdown_json, watchouts_json,
                     ats_collision_flag, ats_notes, verdict, status, archetype,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     dedup_key,
@@ -326,6 +333,7 @@ class StateDB:
                     str(payload.get("work_mode", "Unknown")),
                     str(payload.get("salary", "Undisclosed")),
                     posted_date,
+                    discovery_date,
                     expiry_date,
                     jd_text,
                     jd_hash,
@@ -390,10 +398,13 @@ class StateDB:
         d["ats_collision_flag"] = bool(d.get("ats_collision_flag"))
         d["tracker_synced"] = bool(d.get("tracker_synced"))
 
+        stored_disc = str(d.get("discovery_date") or "").strip()
         ver_status = str(d.get("verification_status", "") or "")
         posted = str(d.get("posted_date", "") or "")
         created_date = str(d.get("created_at", "") or "")[:10]
-        if ver_status.startswith("Imported from "):
+        if stored_disc:
+            discovery_date = stored_disc
+        elif ver_status.startswith("Imported from "):
             discovery_date = _extract_date_iso(posted) or created_date
         else:
             discovery_date = created_date or _extract_date_iso(posted) or ""
@@ -701,7 +712,7 @@ class StateDB:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT status, verdict, posted_date, verification_status, tracker_synced, created_at, updated_at
+                SELECT status, verdict, posted_date, discovery_date, verification_status, tracker_synced, created_at, updated_at
                 FROM jobs
                 """
             ).fetchall()
@@ -727,15 +738,17 @@ class StateDB:
             st = str(r["status"] or "")
             verdict = str(r["verdict"] or "")
             ver_status = str(r["verification_status"] or "")
+            stored_disc = str(r["discovery_date"] or "").strip()
             norm_posted = _extract_date_iso(str(r["posted_date"] or ""))
+            disc_date = stored_disc or norm_posted
             created_today = str(r["created_at"] or "").startswith(today_prefix)
             updated_today = str(r["updated_at"] or "").startswith(today_prefix)
             is_imported = ver_status.startswith("Imported from ")
 
             if is_imported:
-                if norm_posted == today_prefix:
+                if disc_date == today_prefix:
                     identified_today += 1
-            elif created_today or norm_posted == today_prefix:
+            elif created_today or disc_date == today_prefix:
                 identified_today += 1
 
             if st == "discovered" and verdict.startswith("Apply"):

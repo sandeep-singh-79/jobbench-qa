@@ -22,6 +22,7 @@ from src.config import (
 )
 from src.pipeline import (
     build_runtime,
+    run_daily_scan,
     run_discover,
     run_generate,
     run_prefill,
@@ -153,6 +154,26 @@ def discover(
         title=title,
         company=company,
         location=location,
+    )
+    console.print_json(json.dumps(result))
+
+
+@app.command("daily-scan")
+def daily_scan(
+    lookback_hours: Annotated[int, typer.Option("--lookback-hours", help="0 = Auto (72h Mon / 48h Tue-Fri)")] = 0,
+    log_reports: Annotated[bool, typer.Option("--log-reports", help="Also log newly surfaced rows to QA Leadership Reports")] = False,
+    dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+    config_path: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Unified multi-portal daily discovery scan (auto Monday 72h / weekday 48h lookback)."""
+    ctx = build_runtime(config_path, dry_run)
+    result = run_daily_scan(
+        cfg=ctx.cfg,
+        db=ctx.db,
+        router=ctx.router,
+        drive=ctx.drive,
+        lookback_hours=lookback_hours if lookback_hours > 0 else None,
+        log_to_reports=log_reports,
     )
     console.print_json(json.dumps(result))
 

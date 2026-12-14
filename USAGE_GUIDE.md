@@ -54,14 +54,11 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
 ---
 
 ### Tab 1 — `Phase A: Discovery` (Triage & Approval Gate)
-1. **Scan a Portal or Paste a JD:**
-   - Click **Scan `<portal>`** on any portal card, **or** paste a company, title, location, URL, and raw JD text into **Ingest JD / Direct Portal URL** and click **Run Phase A Discovery & Fitment**.
-   - CLI equivalent:
-     ```bash
-     .venv/bin/python -m src.cli discover --url "https://..." --portal direct_ats
-     # or from a local file:
-     .venv/bin/python -m src.cli discover --jd-file examples/sample_jd.md --company "Acme" --title "Test Architect"
-     ```
+1. **Import Gemini Findings, Run Daily Scan, or Paste a JD:**
+   - **Batch Gemini Paste (Default):** Copy the table, bulleted list, or URLs straight from your 9:30 AM Gemini output and click **Import & Score Batch Findings** (`POST /api/jobs/discover-batch`). Check **Also log newly surfaced roles to QA Leadership Reports** to replace manually asking Gemini to log findings.
+   - **Unified Daily Scan (`Run Daily Scan`):** Automatically applies a **72h lookback on Mondays** (back to Friday 9:30 AM) and **48h Tue–Fri** (`POST /api/pipeline/daily-scan` or CLI `.venv/bin/python -m src.cli daily-scan --log-reports`). When ready to retire your Gemini task, copy `config/com.hermes.jobops.dailyscan.plist.example` to `~/Library/LaunchAgents/` to schedule it automatically at 9:30 AM Mon–Fri.
+   - **Pull Latest Sheets / Log Surfaced:** Click **Pull Latest Sheets** to sync external sheet updates (preserving daily report `_tab` dates for Monday weekend lookbacks) or **Log Surfaced to QA Reports** to push pending `discovered` roles to today's report tab.
+   - **Single Portal / JD:** Click **Scan `<portal>`** on any portal card or switch to **Single JD / URL** (CLI: `.venv/bin/python -m src.cli discover --url "https://..." --portal direct_ats`).
 2. **Review the Scorecard & Guardrails:**
    - Default listing order places **Expiring Soon** jobs (earliest upcoming `Closing Date` / `Apply by`) at the top, followed by remaining roles ordered by **latest discovery date**.
    - Filter discovered jobs by **Search Keyword**, **Portal / Channel**, **Company**, **Location / Work Mode**, **Expiry / Apply-By Window**, **Status**, **Min Fit Score**, **Discovery Date**, or quick toggles (**Open / Actionable Only**, **Direct URL Only**, **ATS Collision Flagged**).

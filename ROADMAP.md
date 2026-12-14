@@ -2,18 +2,20 @@
 
 ---
 
-## 1. Budget & Token Management (**Implemented**)
+## 1. Completed Milestones (**Implemented & Closed**)
 
-The following budget and token controls are now active in `config/config.yaml`, `src/llm_router.py`, `src/state_db.py`, `src/web/`, and the Web Dashboard:
-- **Provider Pricing Table (`budget.pricing_per_1m_usd`):** Calculates estimated USD cost per LLM call (`cost_usd`) and stores it in `data/state.db`.
-- **Daily, Monthly & Per-Job Caps (`daily_usd_cap`, `monthly_usd_cap`, `max_tokens_per_job`):** Checked by `LLMRouter` before dispatching any call.
-- **Soft Downgrade (`soft_downgrade_pct: 0.80`):** Automatically downgrades `worker`/`escalate` calls to `budget.downgrade_model` (`9router/ag/gemini-3.8-flash`) once daily or monthly spend reaches 80% of cap.
-- **Hard Stop (`hard_stop_at_cap: true`):** Blocks further LLM calls cleanly (`BudgetExceededError` / HTTP `429`) at 100% cap while deterministic `sync` and `prefill` remain usable at 0 LLM cost.
-- **Dashboard & Config Controls:** Live Daily/Monthly USD spend bars in **Tab 0** and editable budget inputs in **Tab 5**.
+- **Budget & Token Management:** Provider pricing table (`budget.pricing_per_1m_usd`), daily/monthly/per-job caps (`daily_usd_cap`, `monthly_usd_cap`, `max_tokens_per_job`), automatic soft downgrade (`>= 80%`) to Flash (`budget.downgrade_model`), hard stop at 100% (`HTTP 429`), and live spend bars in **Tab 0** + editable controls in **Tab 5**.
+- **High-Value JSONL Sub-Task Telemetry & Exports:** Secret-scrubbing rotating JSONL logger (`data/logs/events.jsonl`, `chmod 600`), filterable viewer (`GET /api/telemetry`), `.venv/bin/python -m src.cli telemetry --export`, and formula-safe CSV/JSONL exports.
+- **In-App Vaults & Portal Management:** Local-only portal credentials (`config/credentials.local.yaml`, `chmod 600`), live `ego-browser` **Test Sign-In** (`POST /api/credentials/{portal}/test`), AI Model Provider API keys vault in `.env` (`PUT /api/providers/keys`, `POST /api/providers/{provider}/test`), and dynamic portal CRUD in **Tab 5**.
+- **Drive-Native & Historical Pull (`run_pull`):** Mtime-cached Master CV & Master Prompt fetching, historical import from `Job Application Tracker - 2026` + `QA Leadership Job Reports - 2026` (preserving `_tab` Monday batch dates), and cumulative vs. today snapshot counters (`Total Jobs Identified` vs. `Jobs Identified Today`).
+- **Applicant UX & Priority Ordering:** Clickable hierarchical **Channel Yield** sub-layers on **Tab 0**, **Expiring Soon → Latest Discovery** sorting with rich filters, expandable JD drawer, portal links, live JD fetch (`POST /api/jobs/{id}/fetch-jd`) on **Tab 1**, and searchable job autocomplete across **Tabs 2–4**.
+- **Phase 1 & Phase 2 Gemini Bridge + Unified Daily Scan:**
+  - **Batch Paste Gemini Findings / URLs** (`POST /api/jobs/discover-batch`) with Flash parsing, O(1) dedup, Phase A scoring, and optional logging of `Surfaced` rows to `QA Leadership Job Reports - 2026` (`POST /api/jobs/log-reports`).
+  - **Unified Daily Multi-Portal Scan** (`POST /api/pipeline/daily-scan`, `.venv/bin/python -m src.cli daily-scan`) automatically applying a **72h Monday weekend lookback** (back to Friday 9:30 AM) vs. **48h Tue–Fri lookback**, plus a ready-to-load weekday 9:30 AM macOS LaunchAgent template (`config/com.hermes.jobops.dailyscan.plist.example`).
 
 ---
 
-## 2. Future Enhancements (Next)
+## 2. Future Enhancements (Open)
 
 - **Web UI Per-Stage Model Dropdowns:** Allow changing `steps.<stage>.primary` directly in **Tab 5** without editing YAML.
 - **Live OpenRouter / Provider Balance Polling:** Fetch remaining credit balance from provider billing APIs where supported.

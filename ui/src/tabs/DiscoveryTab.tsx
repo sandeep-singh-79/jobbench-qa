@@ -1,12 +1,17 @@
 import React, { useMemo, useState } from "react";
 import {
   AlertTriangle,
+  CalendarClock,
   Check,
   ChevronDown,
   ChevronRight,
+  ClipboardList,
+  Download,
   ExternalLink,
+  FileSpreadsheet,
   FileText,
   Pause,
+  Play,
   RefreshCw,
   Search,
   Trash2,
@@ -16,7 +21,12 @@ import { JobRecord } from "../api";
 interface Props {
   jobs: JobRecord[];
   portals: Record<string, any>;
+  dailySchedule?: { lookback_hours?: number; window_label?: string };
   onDiscover: (payload: Record<string, unknown>) => Promise<void>;
+  onDiscoverBatch: (rawFindings: string, logToReports: boolean) => Promise<void>;
+  onDailyScan: (logToReports: boolean, lookbackHours?: number) => Promise<void>;
+  onPullFromDrive: () => Promise<void>;
+  onLogReports: (jobIds?: number[]) => Promise<void>;
   onDecision: (id: number, action: "approve" | "hold" | "discard") => Promise<void>;
   onFetchJd: (id: number) => Promise<void>;
   onSelectJob: (id: number, tab: number) => void;
@@ -28,12 +38,21 @@ const isSafeHttpUrl = (u?: string): boolean => Boolean(u && /^https?:\/\//i.test
 export const DiscoveryTab: React.FC<Props> = ({
   jobs,
   portals,
+  dailySchedule,
   onDiscover,
+  onDiscoverBatch,
+  onDailyScan,
+  onPullFromDrive,
+  onLogReports,
   onDecision,
   onFetchJd,
   onSelectJob,
   busy,
 }) => {
+  const [ingestMode, setIngestMode] = useState<"batch" | "single">("batch");
+  const [batchText, setBatchText] = useState("");
+  const [batchLogReports, setBatchLogReports] = useState(true);
+  const [scanLogReports, setScanLogReports] = useState(true);
   const [company, setCompany] = useState("");
   const [title, setTitle] = useState("");
   const [location, setLocation] = useState("Remote");
@@ -217,8 +236,65 @@ export const DiscoveryTab: React.FC<Props> = ({
     setJdText("");
   };
 
+  const handleBatchSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!batchText.trim()) return;
+    await onDiscoverBatch(batchText, batchLogReports);
+    setBatchText("");
+  };
+
   return (
     <div className="space-y-6">
+      {/* Phase A Sync & Daily Multi-Portal Scan Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4 text-xs">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2 font-semibold text-white">
+            <CalendarClock className="h-4 w-4 text-indigo-400" />
+            Phase A Operations — Gemini Bridge &amp; Unified Daily Scan
+          </div>
+          <div className="text-slate-400">
+            Active Lookback Window:{" "}
+            <span className="rounded bg-indigo-950 px-2 py-0.5 font-mono text-indigo-300">
+              {dailySchedule?.window_label || "Auto (72h Mon / 48h Tue–Fri)"}
+            </span>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-[11px] text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={scanLogReports}
+              onChange={(e) => setScanLogReports(e.target.checked)}
+            />
+            <span>Auto-log to QA Reports</span>
+          </label>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onDailyScan(scanLogReports, dailySchedule?.lookback_hours)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+          >
+            <Play className="h-3.5 w-3.5" /> Run Daily Scan ({dailySchedule?.lookback_hours || 48}h)
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onPullFromDrive()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-700/70 bg-sky-950/70 px-3 py-2 font-medium text-sky-200 hover:bg-sky-900/70 disabled:opacity-50"
+          >
+            <Download className="h-3.5 w-3.5" /> Pull Latest Sheets
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onLogReports()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5" /> Log Surfaced to QA Reports
+          </button>
+        </div>
+      </div>
+
       {/* Portal Controls */}
       <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
         <h3 className="mb-3 text-sm font-semibold text-white">Portal Scrapers (Hybrid Driver Matrix)</h3>
@@ -248,52 +324,119 @@ export const DiscoveryTab: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Manual JD / URL Paste */}
-      <form onSubmit={handleSubmit} className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-3">
-        <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
-          <Search className="h-4 w-4 text-indigo-400" /> Ingest JD / Direct Portal URL
-        </h3>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
-          <input
-            value={company}
-            onChange={(e) => setCompany(e.target.value)}
-            placeholder="Company Name"
-            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-          />
-          <input
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder="Job Title (e.g. Test Architect)"
-            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-          />
-          <input
-            value={location}
-            onChange={(e) => setLocation(e.target.value)}
-            placeholder="Location (Remote / Gurugram / Delhi / Noida)"
-            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-          />
-          <input
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-            placeholder="Portal or ATS URL"
-            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-          />
+      {/* Batch Gemini Findings / Single JD Toggle */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
+            {ingestMode === "batch" ? (
+              <>
+                <ClipboardList className="h-4 w-4 text-emerald-400" /> Paste 9:30 AM Gemini Findings / Batch URLs
+              </>
+            ) : (
+              <>
+                <Search className="h-4 w-4 text-indigo-400" /> Ingest Single JD / Direct Portal URL
+              </>
+            )}
+          </h3>
+          <div className="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setIngestMode("batch")}
+              className={`rounded-md px-3 py-1 font-medium ${
+                ingestMode === "batch" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white"
+              }`}
+            >
+              Batch Gemini Paste
+            </button>
+            <button
+              type="button"
+              onClick={() => setIngestMode("single")}
+              className={`rounded-md px-3 py-1 font-medium ${
+                ingestMode === "single" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white"
+              }`}
+            >
+              Single JD / URL
+            </button>
+          </div>
         </div>
-        <textarea
-          rows={4}
-          value={jdText}
-          onChange={(e) => setJdText(e.target.value)}
-          placeholder="Paste raw job description here (sanitized as untrusted data before triage)..."
-          className="w-full rounded-lg border border-slate-700 bg-slate-950 p-3 text-xs text-white"
-        />
-        <button
-          type="submit"
-          disabled={busy}
-          className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
-        >
-          Run Phase A Discovery & Fitment
-        </button>
-      </form>
+
+        {ingestMode === "batch" ? (
+          <form onSubmit={handleBatchSubmit} className="space-y-3 text-xs">
+            <p className="text-slate-400">
+              Paste the table, bulleted list, or URLs straight from your 9:30 AM Gemini chat. Each role is parsed with
+              the Flash model, deduplicated against SQLite &amp; Tracker, fit-scored using your Master Prompt rules, and
+              optionally logged to today&apos;s tab in <code>QA Leadership Job Reports - 2026</code>.
+            </p>
+            <textarea
+              rows={5}
+              value={batchText}
+              onChange={(e) => setBatchText(e.target.value)}
+              placeholder="| Company | Role | Location | Portal | URL | Summary |&#10;or bulleted list:&#10;- Test Architect at Acme Cloud | Remote | https://..."
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 p-3 text-xs text-white"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={batchLogReports}
+                  onChange={(e) => setBatchLogReports(e.target.checked)}
+                />
+                <span>Also log newly surfaced roles to QA Leadership Reports (replaces manual Gemini sheet prompt)</span>
+              </label>
+              <button
+                type="submit"
+                disabled={busy || !batchText.trim()}
+                className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+              >
+                Import &amp; Score Batch Findings
+              </button>
+            </div>
+          </form>
+        ) : (
+          <form onSubmit={handleSubmit} className="space-y-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+              <input
+                value={company}
+                onChange={(e) => setCompany(e.target.value)}
+                placeholder="Company Name"
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              />
+              <input
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="Job Title (e.g. Test Architect)"
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              />
+              <input
+                value={location}
+                onChange={(e) => setLocation(e.target.value)}
+                placeholder="Location (Remote / Gurugram / Delhi / Noida)"
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              />
+              <input
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                placeholder="Portal or ATS URL"
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              />
+            </div>
+            <textarea
+              rows={4}
+              value={jdText}
+              onChange={(e) => setJdText(e.target.value)}
+              placeholder="Paste raw job description here (sanitized as untrusted data before triage)..."
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 p-3 text-xs text-white"
+            />
+            <button
+              type="submit"
+              disabled={busy}
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+            >
+              Run Phase A Discovery &amp; Fitment
+            </button>
+          </form>
+        )}
+      </div>
 
       {/* Fitment Scorecards + Filter Bar */}
       <div className="space-y-3">

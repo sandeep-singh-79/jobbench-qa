@@ -349,14 +349,19 @@ class GoogleDriveClient:
             "row": row_values,
         }
 
-    def sync_reports_workbook(self, job: dict[str, Any], drive_folder_path: str) -> dict[str, Any]:
-        """Targeted sync to QA Leadership Job Reports - 2026 (Tracker Sync + Daily Report tab)."""
+    def log_daily_report_row(
+        self,
+        job: dict[str, Any],
+        note: str = "",
+        tab_date: str | None = None,
+    ) -> dict[str, Any]:
+        """Upsert a surfaced or active job into the daily tab of QA Leadership Job Reports - 2026 (A:I)."""
         assert_permitted("gdrive-tracker-sync", "gsheets_write_targeted")
         if not self.cfg.google_drive.preserve_dashboard_charts:
             raise RuntimeError("preserve_dashboard_charts invariant must remain True.")
 
-        tracker_row = self._build_tracker_row(job, drive_folder_path)
-        tab_name = format_report_tab_name(today_date_str())
+        tab_name = format_report_tab_name(tab_date or today_date_str())
+        summary_suffix = f" | {note}" if note else ""
         daily_cols_ah = [
             sanitize_sheet_cell(job.get("company", "")),
             sanitize_sheet_cell(job.get("title", "")),
@@ -366,7 +371,7 @@ class GoogleDriveClient:
             sanitize_sheet_cell(job.get("posted_date", today_date_str())),
             sanitize_sheet_cell(job.get("url", "")),
             sanitize_sheet_cell(
-                f"{job.get('verification_status', 'Active')} — Fit {job.get('fit_score', 0)}/10 | {drive_folder_path}"
+                f"{job.get('verification_status', 'Active')} — Fit {job.get('fit_score', 0)}/10{summary_suffix}"
             ),
         ]
 
@@ -375,9 +380,7 @@ class GoogleDriveClient:
                 "synced": True,
                 "dry_run": True,
                 "reports_sheet": self.cfg.google_drive.reports_sheet_title,
-                "tracker_sync_tab": self.cfg.google_drive.reports_sync_tab,
                 "daily_tab": tab_name,
-                "tracker_sync_row": tracker_row,
                 "daily_row": daily_cols_ah,
             }
 
@@ -388,18 +391,6 @@ class GoogleDriveClient:
         if not reports_id:
             raise RuntimeError("Could not resolve QA Leadership Job Reports - 2026 spreadsheet ID.")
 
-        # 1. Mirror into Tracker Sync!A1:H250 (never touches col J notices)
-        sync_action = self._upsert_sheet_row(
-            sheet_id=reports_id,
-            tab_name=self.cfg.google_drive.reports_sync_tab,
-            start_col="A",
-            end_col="H",
-            header_row_num=1,
-            match_col_indices=(0, 1),
-            row_values=tracker_row,
-        )
-
-        # 2. Ensure daily tab exists (copy Report Template header if needed) and upsert A:H + col I formula
         sheets_meta = json.loads(self._run_cli(["gsheets", "readonly", "list-sheets", reports_id, "--json"]))
         titles = {s.get("title") for s in sheets_meta if isinstance(s, dict)}
         if tab_name not in titles:
@@ -440,7 +431,55 @@ class GoogleDriveClient:
             "synced": True,
             "dry_run": False,
             "reports_sheet_id": reports_id,
-            "tracker_sync_action": sync_action,
             "daily_tab": tab_name,
             "daily_action": daily_action,
+        }
+
+    def sync_reports_workbook(self, job: dict[str, Any], drive_folder_path: str) -> dict[str, Any]:
+        """Targeted sync to QA Leadership Job Reports - 2026 (Tracker Sync + Daily Report tab)."""
+        assert_permitted("gdrive-tracker-sync", "gsheets_write_targeted")
+        if not self.cfg.google_drive.preserve_dashboard_charts:
+            raise RuntimeError("preserve_dashboard_charts invariant must remain True.")
+
+        tracker_row = self._build_tracker_row(job, drive_folder_path)
+        if self.dry_run:
+            daily_res = self.log_daily_report_row(job, note=drive_folder_path)
+            return {
+                "synced": True,
+                "dry_run": True,
+                "reports_sheet": self.cfg.google_drive.reports_sheet_title,
+                "tracker_sync_tab": self.cfg.google_drive.reports_sync_tab,
+                "daily_tab": daily_res["daily_tab"],
+                "tracker_sync_row": tracker_row,
+                "daily_row": daily_res["daily_row"],
+            }
+
+        reports_id = self.resolve_file_id(
+            self.cfg.google_drive.reports_sheet_id_env,
+            self.cfg.google_drive.reports_sheet_title,
+        )
+        if not reports_id:
+            raise RuntimeError("Could not resolve QA Leadership Job Reports - 2026 spreadsheet ID.")
+
+        # 1. Mirror into Tracker Sync!A1:H250 (never touches col J notices)
+        sync_action = self._upsert_sheet_row(
+            sheet_id=reports_id,
+            tab_name=self.cfg.google_drive.reports_sync_tab,
+            start_col="A",
+            end_col="H",
+            header_row_num=1,
+            match_col_indices=(0, 1),
+            row_values=tracker_row,
+        )
+
+        # 2. Upsert today's Daily Report tab A:H + live col I formula referencing Tracker Sync
+        daily_res = self.log_daily_report_row(job, note=drive_folder_path)
+
+        return {
+            "synced": True,
+            "dry_run": False,
+            "reports_sheet_id": reports_id,
+            "tracker_sync_action": sync_action,
+            "daily_tab": daily_res["daily_tab"],
+            "daily_action": daily_res["daily_action"],
         }

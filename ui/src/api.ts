@@ -88,6 +88,18 @@ export const api = {
   getJobDetail: (id: number) => req<any>(`/api/jobs/${id}`),
   discover: (payload: Record<string, unknown>) =>
     req<any>("/api/jobs/discover", { method: "POST", body: JSON.stringify(payload) }),
+  discoverBatch: (raw_findings: string, log_to_reports = false) =>
+    req<any>("/api/jobs/discover-batch", {
+      method: "POST",
+      body: JSON.stringify({ raw_findings, log_to_reports }),
+    }),
+  logReports: (job_ids?: number[], limit = 25) =>
+    req<any>("/api/jobs/log-reports", {
+      method: "POST",
+      body: JSON.stringify({ job_ids, limit }),
+    }),
+  dailyScan: (payload: Record<string, unknown> = {}) =>
+    req<any>("/api/pipeline/daily-scan", { method: "POST", body: JSON.stringify(payload) }),
   fetchJobJd: (id: number) => req<any>(`/api/jobs/${id}/fetch-jd`, { method: "POST" }),
   runFull: (payload: Record<string, unknown>) =>
     req<any>("/api/pipeline/run-full", { method: "POST", body: JSON.stringify(payload) }),

@@ -268,3 +268,51 @@ def test_run_ego_nodejs_captures_stderr(monkeypatch):
     )
     out = EgoLiteScraper(cfg, dry_run=False)._run_ego_nodejs("console.log(1)")
     assert "__AUTH_TEST__" in out
+
+
+def test_batch_discover_log_reports_and_daily_scan(tmp_path: Path):
+    from datetime import UTC, datetime
+
+    from src.pipeline import compute_daily_lookback_hours
+
+    # Verify Monday = 72h vs Tuesday = 48h lookback rule
+    monday_dt = datetime(2026, 12, 14, 9, 30, tzinfo=UTC)
+    tuesday_dt = datetime(2026, 12, 15, 9, 30, tzinfo=UTC)
+    assert compute_daily_lookback_hours("Asia/Kolkata", monday_dt)[0] == 72
+    assert compute_daily_lookback_hours("Asia/Kolkata", tuesday_dt)[0] == 48
+
+    cfg_copy = tmp_path / "config.yaml"
+    shutil.copy(EXAMPLE_CONFIG_PATH, cfg_copy)
+    app = create_app(
+        config_path=cfg_copy,
+        dry_run=True,
+        db_path_override=tmp_path / "batch_scan.db",
+    )
+    client = TestClient(app)
+
+    md_table = (
+        "| Company | Job Title | Location | Portal | URL | Summary |\n"
+        "|---|---|---|---|---|---|\n"
+        "| BatchAlpha | Principal Test Architect | Remote | LinkedIn | https://linkedin.com/jobs/1 | Playwright & CI/CD |\n"
+        "| BatchBeta | QA Manager | Gurugram | Naukri | https://naukri.com/job/2 | Python & AI testing |\n"
+    )
+    batch_res = client.post(
+        "/api/jobs/discover-batch",
+        json={"raw_findings": md_table, "log_to_reports": True},
+    )
+    assert batch_res.status_code == 200
+    bjson = batch_res.json()
+    assert bjson["processed"] == 2
+    assert bjson["new_imported"] == 2
+    assert bjson["reports_log"]["logged_count"] == 2
+
+    manual_log = client.post("/api/jobs/log-reports", json={"limit": 5})
+    assert manual_log.status_code == 200
+    assert manual_log.json()["logged_count"] >= 2
+
+    scan_res = client.post("/api/pipeline/daily-scan", json={"log_to_reports": True})
+    assert scan_res.status_code == 200
+    sjson = scan_res.json()
+    assert sjson["portals_scanned"] >= 1
+    assert sjson["processed"] >= 1
+    assert sjson["lookback_hours"] in (48, 72)

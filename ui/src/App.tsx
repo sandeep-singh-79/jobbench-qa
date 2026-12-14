@@ -336,6 +336,7 @@ export default function App() {
           <DiscoveryTab
             jobs={jobs}
             portals={config?.portals || {}}
+            dailySchedule={dashboard?.daily_schedule}
             busy={busy}
             onDiscover={(payload) =>
               runAction(
@@ -346,6 +347,55 @@ export default function App() {
                 "Phase A Discovery completed.",
                 "discover",
                 true
+              )
+            }
+            onDiscoverBatch={(rawFindings, logToReports) =>
+              runAction(
+                async () => {
+                  const res = await api.discoverBatch(rawFindings, logToReports);
+                  if (res.jobs?.[0]?.job_id) setSelectedJobId(res.jobs[0].job_id);
+                  return `Batch imported ${res.processed ?? 0} roles (${res.new_imported ?? 0} new)${
+                    res.reports_log ? ` & logged ${res.reports_log.logged_count} to QA Reports` : ""
+                  }.`;
+                },
+                "Batch Gemini findings imported.",
+                "discover",
+                true
+              )
+            }
+            onDailyScan={(logToReports, lookbackHours) =>
+              runAction(
+                async () => {
+                  const res = await api.dailyScan({
+                    log_to_reports: logToReports,
+                    lookback_hours: lookbackHours || undefined,
+                  });
+                  return `Daily scan (${res.lookback_hours}h): ${res.processed} checked, ${res.new_imported} new across ${res.portals_scanned} portals.`;
+                },
+                "Daily multi-portal scan completed.",
+                "discover",
+                true
+              )
+            }
+            onPullFromDrive={() =>
+              runAction(
+                async () => {
+                  const res = await api.pullFromDrive();
+                  return `Pulled ${res.imported ?? 0} new / ${res.updated ?? 0} updated jobs from Google Sheets.`;
+                },
+                "Pulled latest Google Sheets data.",
+                "sync",
+                true
+              )
+            }
+            onLogReports={(jobIds) =>
+              runAction(
+                async () => {
+                  const res = await api.logReports(jobIds);
+                  return `Logged ${res.logged_count ?? 0} surfaced jobs to QA Leadership Reports.`;
+                },
+                "Logged surfaced jobs to QA Reports.",
+                "sync"
               )
             }
             onDecision={(id, action) =>
