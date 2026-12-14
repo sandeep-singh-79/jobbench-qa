@@ -369,7 +369,12 @@ def create_app(
         ctx.db.log_step_run("decision", "ok", f"Human action: {req.action} -> {new_status}", job_id=job_id)
         sync_res = None
         if req.action == "mark_applied" and job.get("cv_path") and job.get("cover_letter_path"):
-            sync_res = run_sync(job_id=job_id, cfg=ctx.cfg, db=ctx.db, drive=ctx.drive)
+            try:
+                sync_res = run_sync(job_id=job_id, cfg=ctx.cfg, db=ctx.db, drive=ctx.drive)
+            except Exception as exc:
+                ctx.db.log_step_run("sync", "error", f"Mark Applied sync failed: {exc}", job_id=job_id)
+                status_code = 503 if "rateLimitExceeded" in str(exc) or "RATE_LIMIT_EXCEEDED" in str(exc) else 400
+                raise HTTPException(status_code=status_code, detail=str(exc)) from exc
         return {"job_id": job_id, "status": new_status, "sync": sync_res}
 
     @app.post("/api/jobs/{job_id}/generate")
@@ -391,8 +396,9 @@ def create_app(
             return run_fetch_drive_docs(job_id=job_id, cfg=ctx.cfg, db=ctx.db, drive=ctx.drive)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            status_code = 503 if "rateLimitExceeded" in str(exc) or "RATE_LIMIT_EXCEEDED" in str(exc) else 400
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
 
     @app.post("/api/jobs/{job_id}/review")
     def api_review(job_id: int, req: ReviewRequest | None = None) -> dict[str, Any]:

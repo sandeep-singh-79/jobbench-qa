@@ -40,10 +40,20 @@ class GoogleDriveClient:
         self.env = load_env_dict(env_path)
 
     def _run_cli(self, cmd: list[str]) -> str:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(f"Command failed ({' '.join(cmd)}): {proc.stderr.strip() or proc.stdout.strip()}")
-        return proc.stdout
+        backoff_seconds = (3.0, 6.0, 12.0)
+        for attempt in range(len(backoff_seconds) + 1):
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode == 0:
+                return proc.stdout
+            err_msg = proc.stderr.strip() or proc.stdout.strip()
+            is_rate_limit = any(
+                tok in err_msg for tok in ("rateLimitExceeded", "RATE_LIMIT_EXCEEDED", "Quota exceeded", "Too Many Requests")
+            )
+            if is_rate_limit and attempt < len(backoff_seconds):
+                time.sleep(backoff_seconds[attempt])
+                continue
+            raise RuntimeError(f"Command failed ({' '.join(cmd)}): {err_msg}")
+        raise RuntimeError(f"Command failed ({' '.join(cmd)})")
 
     def resolve_file_id(self, env_var: str, exact_title: str) -> str | None:
         """Resolve Drive/Sheet ID by configured env var first, then exact-title lookup."""
@@ -192,16 +202,8 @@ class GoogleDriveClient:
         return collected
 
     def _ls_folder(self, folder_id: str) -> list[dict[str, Any]]:
-        """List files/folders inside a Drive folder with one retry on rateLimitExceeded."""
-        cmd = ["gdrive", "readonly", "ls", folder_id, "--json"]
-        try:
-            out = self._run_cli(cmd)
-        except RuntimeError as exc:
-            if "rateLimitExceeded" in str(exc) or "RATE_LIMIT_EXCEEDED" in str(exc) or "403" in str(exc):
-                time.sleep(2.0)
-                out = self._run_cli(cmd)
-            else:
-                raise
+        """List files/folders inside a Drive folder."""
+        out = self._run_cli(["gdrive", "readonly", "ls", folder_id, "--json"])
         items = json.loads(out)
         return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
 
@@ -341,8 +343,7 @@ class GoogleDriveClient:
         assert_permitted("gdrive-tracker-sync", "gdrive_write")
         if self.dry_run:
             return f"dryrun-folder-{name}"
-        out = self._run_cli(["gdrive", "readonly", "ls", parent_id, "--json"])
-        items = json.loads(out)
+        items = self._ls_folder(parent_id)
         for item in items:
             if item.get("name") == name and item.get("mimeType") == "application/vnd.google-apps.folder":
                 return str(item["id"])

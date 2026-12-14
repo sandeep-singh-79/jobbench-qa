@@ -290,3 +290,29 @@ def test_fetch_drive_docs_and_audit_only_review(tmp_path: Path, monkeypatch):
     assert updated["cv_path"].endswith("Sandeep_AVP_NatWest.docx")
     assert updated["cover_letter_path"].endswith("Sandeep_Cover_Letter_NatWest.docx")
     assert "drive.google.com/drive/folders/natwest-dir" in updated["drive_folder_url"]
+
+
+def test_gdrive_run_cli_retries_rate_limit(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+
+    from src import gdrive_client
+
+    cfg = load_config(Path("config/config.example.yaml"))
+    drive = GoogleDriveClient(cfg, dry_run=False)
+
+    attempts = {"count": 0}
+    sleeps: list[float] = []
+
+    def fake_run(cmd, capture_output=True, text=True, check=False):
+        attempts["count"] += 1
+        if attempts["count"] < 3:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="googleapi: Error 403: ... rateLimitExceeded")
+        return subprocess.CompletedProcess(cmd, 0, stdout='[{"id": "ok"}]', stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(gdrive_client.time, "sleep", lambda sec: sleeps.append(sec))
+
+    out = drive._run_cli(["gdrive", "readonly", "ls", "folder-id", "--json"])
+    assert out == '[{"id": "ok"}]'
+    assert attempts["count"] == 3
+    assert sleeps == [3.0, 6.0]
