@@ -66,7 +66,7 @@ export const ConfigTab: React.FC<Props> = ({
   const [credTestResults, setCredTestResults] = useState<Record<string, any>>({});
 
   // Local-only AI provider API key state (saved to gitignored .env, never browser storage)
-  const [keyProvider, setKeyProvider] = useState("anthropic");
+  const [keyProvider, setKeyProvider] = useState("9router");
   const [providerApiKey, setProviderApiKey] = useState("");
   const [testingProvider, setTestingProvider] = useState<string | null>(null);
   const [providerTestResults, setProviderTestResults] = useState<Record<string, any>>({});

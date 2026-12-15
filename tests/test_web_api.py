@@ -70,9 +70,11 @@ def test_web_api_full_stage_flow(tmp_path: Path, monkeypatch):
 def test_in_app_credentials_and_dynamic_portals(tmp_path: Path):
     cfg_copy = tmp_path / "config.yaml"
     cred_path = tmp_path / "credentials.local.yaml"
-    raw = EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8").replace(
-        'credentials_file: "config/credentials.local.yaml"',
-        f'credentials_file: "{cred_path}"',
+    vault_path = tmp_path / "credentials.local.enc"
+    raw = (
+        EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8")
+        .replace('credentials_file: "config/credentials.local.yaml"', f'credentials_file: "{cred_path}"')
+        .replace('vault_file: "config/credentials.local.enc"', f'vault_file: "{vault_path}"')
     )
     cfg_copy.write_text(raw, encoding="utf-8")
 
@@ -192,6 +194,53 @@ def test_provider_api_keys_vault_crud(tmp_path: Path, monkeypatch):
     assert "ANTHROPIC_API_KEY" not in env_file.read_text(encoding="utf-8")
 
 
+def test_9router_key_probe_checks_chat_completions_auth(tmp_path: Path, monkeypatch):
+    import httpx
+
+    from src import config as cfg_mod
+    from src.config import load_config, test_provider_key
+
+    monkeypatch.delenv("NINE_ROUTER_API_KEY", raising=False)
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.app.dry_run = False
+    cfg.providers["9router"].allow_empty_key = False
+    env_file = tmp_path / ".env"
+
+    monkeypatch.setattr(cfg_mod, "probe_9router", lambda *a, **kw: (True, ["oc/deepseek-v4.1-flash-free"]))
+
+    missing = test_provider_key("9router", cfg, env_path=env_file)
+    assert missing["ok"] is False
+    assert missing["status"] == "missing_key"
+
+    env_file.write_text("NINE_ROUTER_API_KEY=bad-key\n", encoding="utf-8")
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            if headers and headers.get("Authorization") == "Bearer valid-key":
+                return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+            return httpx.Response(401, json={"error": {"code": "invalid_api_key"}})
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    bad = test_provider_key("9router", cfg, env_path=env_file)
+    assert bad["ok"] is False
+    assert bad["status"] == "invalid_key"
+
+    env_file.write_text("NINE_ROUTER_API_KEY=valid-key\n", encoding="utf-8")
+    good = test_provider_key("9router", cfg, env_path=env_file)
+    assert good["ok"] is True
+    assert good["status"] == "verified"
+    assert "oc/deepseek-v4.1-flash-free" in good["message"]
+
+
 def test_fetch_live_jd_endpoint_updates_job_details(tmp_path: Path):
     cfg_copy = tmp_path / "config.yaml"
     shutil.copy(EXAMPLE_CONFIG_PATH, cfg_copy)
@@ -231,6 +280,7 @@ def test_ego_lite_login_script_uses_list_task_spaces(tmp_path: Path, monkeypatch
     cfg = load_config(EXAMPLE_CONFIG_PATH)
     cfg.app.dry_run = False
     cfg.storage.credentials_file = str(tmp_path / "creds.yaml")
+    cfg.storage.vault_file = str(tmp_path / "creds.enc")
     cfg.storage.log_file = str(tmp_path / "events.jsonl")
     save_portal_credentials("linkedin", "user@example.com", "secret-pw", cfg)
 

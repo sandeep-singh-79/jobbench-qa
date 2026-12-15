@@ -76,6 +76,14 @@ class BudgetConfig(BaseModel):
             "claude-opus-4-6": ModelPrice(input=15.00, output=75.00),
             "gemini-2.5-pro": ModelPrice(input=1.25, output=10.00),
             "o3": ModelPrice(input=10.00, output=40.00),
+            "oc/deepseek-v4.1-flash-free": ModelPrice(input=0.0, output=0.0),
+            "oc/mimo-v2.6-flash-free": ModelPrice(input=0.0, output=0.0),
+            "oc/nemotron-3.5-super-vl-free": ModelPrice(input=0.0, output=0.0),
+            "oc/nemotron-3.5-lightning-free": ModelPrice(input=0.0, output=0.0),
+            "oc/hy4-flash-free": ModelPrice(input=0.0, output=0.0),
+            "oc/big-pickle": ModelPrice(input=0.0, output=0.0),
+            "oc/iceman-free": ModelPrice(input=0.0, output=0.0),
+            "mmf/mimo-auto": ModelPrice(input=0.0, output=0.0),
             "mock-worker": ModelPrice(input=0.0, output=0.0),
             "mock-advisor": ModelPrice(input=0.0, output=0.0),
         }
@@ -288,9 +296,10 @@ def check_provider_health(cfg: AppConfig, env_path: Path | None = None) -> dict[
         live_models: list[str] = []
         if name == "9router" or "localhost" in prov.base_url or "127.0.0.1" in prov.base_url:
             reachable, live_models = probe_9router(prov.base_url)
+        key_ok = key_set or prov.allow_empty_key
         ready = (
             prov.transport == "mock"
-            or (reachable is True)
+            or (reachable is True and key_ok)
             or (key_set and (reachable is not False))
         )
         status[name] = {
@@ -614,17 +623,71 @@ def test_provider_key(
     env = load_env_dict(env_path)
     api_key = env.get(prov.key_env, "").strip() if prov.key_env else ""
     if pname == "9router" or "localhost" in prov.base_url or "127.0.0.1" in prov.base_url:
+        if cfg.app.dry_run:
+            return {
+                "provider": pname,
+                "ok": bool(api_key or prov.allow_empty_key),
+                "status": "dry_run_ok" if (api_key or prov.allow_empty_key) else "missing_key",
+                "message": (
+                    f"Dry-run check: {prov.key_env} is {'SET' if api_key else 'NOT SET'}."
+                ),
+            }
         ok, models = probe_9router(prov.base_url, timeout=timeout)
+        if not ok:
+            return {
+                "provider": pname,
+                "ok": False,
+                "status": "unreachable",
+                "model_count": 0,
+                "message": f"9Router not reachable at {prov.base_url}. Ensure 9router is running and accessible outside sandbox.",
+            }
+        if not api_key and not prov.allow_empty_key:
+            return {
+                "provider": pname,
+                "ok": False,
+                "status": "missing_key",
+                "model_count": len(models),
+                "message": f"9Router is reachable ({len(models)} models), but {prov.key_env} is NOT SET. Create/copy an API key at http://localhost:20128 and save it here.",
+            }
+        probe_model = next((m for m in models if m.endswith("-free") or m.startswith("oc/")), None) or (
+            models[0] if models else (prov.models[0] if prov.models else "oc/deepseek-v4.1-flash-free")
+        )
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                chat_resp = client.post(
+                    prov.base_url.rstrip("/") + "/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": probe_model,
+                        "messages": [{"role": "user", "content": "Reply with OK"}],
+                        "max_tokens": 1,
+                    },
+                )
+                if chat_resp.status_code in (401, 403):
+                    return {
+                        "provider": pname,
+                        "ok": False,
+                        "status": "missing_key" if not api_key else "invalid_key",
+                        "model_count": len(models),
+                        "message": f"9Router rejected API key on /chat/completions (HTTP {chat_resp.status_code}). Check NINE_ROUTER_API_KEY from http://localhost:20128.",
+                    }
+        except httpx.HTTPError as exc:
+            return {
+                "provider": pname,
+                "ok": False,
+                "status": "network_error",
+                "model_count": len(models),
+                "message": f"9Router chat probe error: {exc}",
+            }
         return {
             "provider": pname,
-            "ok": ok,
-            "status": "reachable" if ok else "unreachable",
+            "ok": True,
+            "status": "verified",
             "model_count": len(models),
-            "message": (
-                f"9Router reachable with {len(models)} models."
-                if ok
-                else f"9Router not reachable at {prov.base_url}."
-            ),
+            "message": f"9Router authenticated cleanly ({len(models)} models; probed {probe_model}).",
         }
 
     if not api_key and not prov.allow_empty_key:

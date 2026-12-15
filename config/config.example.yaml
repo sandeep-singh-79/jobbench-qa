@@ -32,6 +32,9 @@ providers:
     allow_empty_key: true
     timeout_seconds: 60
     models:
+      - "oc/deepseek-v4.1-flash-free"
+      - "oc/mimo-v2.6-flash-free"
+      - "oc/nemotron-3.5-super-vl-free"
       - "ag/claude-sonnet-4-6"
       - "ag/claude-opus-4-6-thinking"
       - "ag/gemini-3.8-flash"

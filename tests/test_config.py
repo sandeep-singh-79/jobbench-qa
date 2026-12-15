@@ -37,6 +37,7 @@ def test_local_credentials_never_leaked_in_ui_redaction(tmp_path: Path):
     )
     cfg = load_config(EXAMPLE_CONFIG_PATH, env_path=env_file)
     cfg.storage.credentials_file = str(tmp_path / "creds.yaml")
+    cfg.storage.vault_file = str(tmp_path / "creds.enc")
 
     email, pw = get_portal_credentials("linkedin", cfg, env_path=env_file)
     assert email == "user@example.com"
