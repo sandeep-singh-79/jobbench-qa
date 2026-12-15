@@ -55,6 +55,13 @@ from src.pipeline import (
 from src.scrapers.base import validate_scrape_target
 from src.scrapers.ego_lite import EgoLiteScraper
 from src.telemetry_logger import get_subtask_logger, serialize_records
+from src.vault import (
+    VaultLockedError,
+    get_vault_status,
+    lock_vault,
+    setup_or_rotate_vault,
+    unlock_vault,
+)
 from src.web.schemas import (
     BatchDiscoverRequest,
     ConfigUpdateRequest,
@@ -67,6 +74,9 @@ from src.web.schemas import (
     PortalUpsertRequest,
     ProviderKeyRequest,
     ReviewRequest,
+    VaultLockRequest,
+    VaultSetupRequest,
+    VaultUnlockRequest,
 )
 
 
@@ -514,28 +524,99 @@ def create_app(
         target.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
         return redact_config_for_ui(cfg)
 
+    @app.get("/api/vault/status")
+    def api_vault_status() -> dict[str, Any]:
+        ctx = get_ctx()
+        return {
+            "vault_status": get_vault_status(ctx.cfg),
+            "portal_credentials": check_portal_credentials_status(ctx.cfg),
+        }
+
+    @app.post("/api/vault/setup")
+    def api_vault_setup(req: VaultSetupRequest) -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            status = setup_or_rotate_vault(
+                ctx.cfg,
+                req.passphrase,
+                current_passphrase=req.current_passphrase,
+                remember_in_keyring=req.remember_in_keyring,
+            )
+        except VaultLockedError as exc:
+            raise HTTPException(status_code=423, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "vault_status": status,
+            "portal_credentials": check_portal_credentials_status(ctx.cfg),
+        }
+
+    @app.post("/api/vault/unlock")
+    def api_vault_unlock(req: VaultUnlockRequest) -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            status = unlock_vault(
+                ctx.cfg,
+                req.passphrase,
+                remember_in_keyring=req.remember_in_keyring,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "vault_status": status,
+            "portal_credentials": check_portal_credentials_status(ctx.cfg),
+        }
+
+    @app.post("/api/vault/lock")
+    def api_vault_lock(req: VaultLockRequest | None = None) -> dict[str, Any]:
+        ctx = get_ctx()
+        status = lock_vault(
+            ctx.cfg,
+            clear_keyring_slot=bool(req.clear_keyring_slot) if req else False,
+        )
+        return {
+            "vault_status": status,
+            "portal_credentials": check_portal_credentials_status(ctx.cfg),
+        }
+
     @app.put("/api/credentials")
     def api_save_credentials(req: PortalCredentialsRequest) -> dict[str, Any]:
         ctx = get_ctx()
         try:
-            cred_path = save_portal_credentials(req.portal, req.email, req.password, ctx.cfg)
+            cred_path = save_portal_credentials(
+                req.portal,
+                req.email,
+                req.password,
+                ctx.cfg,
+                passphrase=req.passphrase,
+                remember_in_keyring=req.remember_in_keyring,
+            )
+        except VaultLockedError as exc:
+            raise HTTPException(status_code=423, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        # Never echo email or password back in HTTP response
+        # Never echo email, password, or passphrase back in HTTP response
         return {
             "status": "saved",
             "portal": req.portal.strip().lower(),
             "stored_in": cred_path.name,
+            "vault_status": get_vault_status(ctx.cfg),
             "portal_credentials": check_portal_credentials_status(ctx.cfg),
         }
 
     @app.delete("/api/credentials/{portal_name}")
     def api_delete_credentials(portal_name: str) -> dict[str, Any]:
         ctx = get_ctx()
-        deleted = delete_portal_credentials(portal_name, ctx.cfg)
+        try:
+            deleted = delete_portal_credentials(portal_name, ctx.cfg)
+        except VaultLockedError as exc:
+            raise HTTPException(status_code=423, detail=str(exc)) from exc
         return {
             "deleted": deleted,
             "portal": portal_name,
+            "vault_status": get_vault_status(ctx.cfg),
             "portal_credentials": check_portal_credentials_status(ctx.cfg),
         }
 

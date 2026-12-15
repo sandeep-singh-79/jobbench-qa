@@ -91,20 +91,62 @@ def doctor(
 def setup(
     config_path: Annotated[Path | None, typer.Option("--config", help="Path to config YAML")] = None,
 ) -> None:
-    """Interactive local-only setup wizard for providers, portals, and portal credentials."""
+    """Interactive local-only setup wizard for encrypted vault, providers, portals, and credentials."""
+    from src.vault import get_vault_status, setup_or_rotate_vault, unlock_vault
+
     out = auto_wire_local_config(output_path=config_path)
     cfg = load_config(out)
     console.print(f"[green]Auto-wired local config:[/green] {out}")
 
-    if typer.confirm("Configure local-only portal credentials (stored in gitignored config/credentials.local.yaml, chmod 600)?", default=True):
+    v_status = get_vault_status(cfg)
+    vault_passphrase: str | None = None
+    remember_keyring = True
+    if not v_status["initialized"]:
+        if typer.confirm(
+            "Initialize AES-256-GCM encrypted credential vault with a Master Passphrase (recommended; migrates any plaintext credentials.local.yaml)?",
+            default=True,
+        ):
+            while True:
+                p1 = typer.prompt("Master Passphrase (min 8 chars)", hide_input=True)
+                p2 = typer.prompt("Confirm Master Passphrase", hide_input=True)
+                if p1 != p2:
+                    console.print("[red]Passphrases do not match. Try again.[/red]")
+                    continue
+                remember_keyring = typer.confirm(
+                    "Cache unlock key in OS Keychain for zero-prompt daily runs?", default=True
+                )
+                res = setup_or_rotate_vault(cfg, p1, remember_in_keyring=remember_keyring)
+                vault_passphrase = p1
+                console.print(
+                    f"[green]Encrypted vault ready:[/green] {res['vault_file']} "
+                    f"(migrated {res.get('migrated_legacy_count', 0)} plaintext entries)."
+                )
+                break
+    elif v_status["locked"] and typer.confirm(
+        "Encrypted credential vault is locked (e.g. new user account). Unlock it now?", default=True
+    ):
+        p1 = typer.prompt("Vault Master Passphrase", hide_input=True)
+        remember_keyring = typer.confirm("Cache unlock key in this user's OS Keychain?", default=True)
+        unlock_vault(cfg, p1, remember_in_keyring=remember_keyring)
+        vault_passphrase = p1
+        console.print("[green]Encrypted vault unlocked.[/green]")
+
+    if typer.confirm("Configure local-only portal credentials (stored in encrypted vault, chmod 600)?", default=True):
         for portal_name in sorted(cfg.portals.keys()):
             if cfg.portals[portal_name].auth_mode == "public":
                 continue
             if typer.confirm(f"Enter local credentials for '{portal_name}'?", default=False):
                 email = typer.prompt(f"{portal_name} email/username")
                 password = typer.prompt(f"{portal_name} password", hide_input=True)
-                cred_file = save_portal_credentials(portal_name, email, password, cfg)
-                console.print(f"[green]Saved '{portal_name}' credentials locally in {cred_file} (chmod 600).[/green]")
+                cred_file = save_portal_credentials(
+                    portal_name,
+                    email,
+                    password,
+                    cfg,
+                    passphrase=vault_passphrase,
+                    remember_in_keyring=remember_keyring,
+                )
+                console.print(f"[green]Saved '{portal_name}' credentials securely in {cred_file} (chmod 600).[/green]")
 
     if typer.confirm("Add a custom job portal to scrape?", default=False):
         name = typer.prompt("Portal slug (e.g. instahyre, wellfound, cutshort)")
@@ -328,6 +370,40 @@ def ui(
     fastapi_app = create_app(config_path=config_path, dry_run=dry_run)
     console.print(f"[green]Launching Agentic Job Ops Dashboard:[/green] http://{host}:{port}")
     uvicorn.run(fastapi_app, host=host, port=port, log_level="info")
+
+
+@app.command()
+def vault(
+    action: Annotated[str, typer.Argument(help="status | setup | unlock | lock")] = "status",
+    no_keyring: Annotated[bool, typer.Option("--no-keyring", help="Do not cache unlock key in OS Keychain")] = False,
+    clear_keyring: Annotated[bool, typer.Option("--clear-keyring", help="With lock, also remove OS Keychain slot")] = False,
+    config_path: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Manage dual-slot AES-256-GCM encrypted credential vault (passphrase + OS keyring)."""
+    from src.vault import get_vault_status, lock_vault, setup_or_rotate_vault, unlock_vault
+
+    cfg = load_config(config_path)
+    act = action.strip().lower()
+    if act == "status":
+        console.print_json(json.dumps(get_vault_status(cfg)))
+    elif act == "setup":
+        st = get_vault_status(cfg)
+        curr = typer.prompt("Current Vault Passphrase", hide_input=True) if st["locked"] else None
+        p1 = typer.prompt("New Master Passphrase (min 8 chars)", hide_input=True)
+        p2 = typer.prompt("Confirm Master Passphrase", hide_input=True)
+        if p1 != p2:
+            raise typer.BadParameter("Passphrases do not match.")
+        res = setup_or_rotate_vault(cfg, p1, current_passphrase=curr, remember_in_keyring=not no_keyring)
+        console.print_json(json.dumps(res))
+    elif act == "unlock":
+        p1 = typer.prompt("Vault Master Passphrase", hide_input=True)
+        res = unlock_vault(cfg, p1, remember_in_keyring=not no_keyring)
+        console.print_json(json.dumps(res))
+    elif act == "lock":
+        res = lock_vault(cfg, clear_keyring_slot=clear_keyring)
+        console.print_json(json.dumps(res))
+    else:
+        raise typer.BadParameter("Action must be one of: status, setup, unlock, lock.")
 
 
 if __name__ == "__main__":

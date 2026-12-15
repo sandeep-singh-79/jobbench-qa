@@ -1,11 +1,20 @@
 import React, { useEffect, useState } from "react";
-import { Cpu, Globe, KeyRound, Loader2, LogIn, Plus, Save, Shield, Trash2 } from "lucide-react";
+import { Cpu, Globe, KeyRound, Loader2, Lock, LogIn, Plus, Save, Shield, Trash2, Unlock } from "lucide-react";
 
 interface Props {
   config: any;
   permissions: any[];
   onSaveThresholds: (payload: Record<string, unknown>) => Promise<void>;
-  onSaveCredentials: (portal: string, email: string, password: string) => Promise<void>;
+  onSaveCredentials: (
+    portal: string,
+    email: string,
+    password: string,
+    passphrase?: string,
+    rememberInKeyring?: boolean
+  ) => Promise<void>;
+  onSetupVault: (passphrase: string, currentPassphrase?: string, rememberInKeyring?: boolean) => Promise<void>;
+  onUnlockVault: (passphrase: string, rememberInKeyring?: boolean) => Promise<void>;
+  onLockVault: (clearKeyringSlot?: boolean) => Promise<void>;
   onTestCredentials: (portal: string) => Promise<any>;
   onDeleteCredentials: (portal: string) => Promise<void>;
   onSaveProviderKey: (provider: string, apiKey: string) => Promise<void>;
@@ -21,6 +30,9 @@ export const ConfigTab: React.FC<Props> = ({
   permissions,
   onSaveThresholds,
   onSaveCredentials,
+  onSetupVault,
+  onUnlockVault,
+  onLockVault,
   onTestCredentials,
   onDeleteCredentials,
   onSaveProviderKey,
@@ -42,10 +54,14 @@ export const ConfigTab: React.FC<Props> = ({
   const [softPct, setSoftPct] = useState(80);
   const [hardStop, setHardStop] = useState(true);
 
-  // Local-only credential entry state (never persisted in browser storage)
+  // Local-only credential & dual-slot encrypted vault state (never persisted in browser storage)
   const [credPortal, setCredPortal] = useState("linkedin");
   const [credEmail, setCredEmail] = useState("");
   const [credPassword, setCredPassword] = useState("");
+  const [vaultPassphrase, setVaultPassphrase] = useState("");
+  const [vaultCurrentPassphrase, setVaultCurrentPassphrase] = useState("");
+  const [rememberInKeyring, setRememberInKeyring] = useState(true);
+  const [showRotateVault, setShowRotateVault] = useState(false);
   const [testingPortal, setTestingPortal] = useState<string | null>(null);
   const [credTestResults, setCredTestResults] = useState<Record<string, any>>({});
 
@@ -84,6 +100,15 @@ export const ConfigTab: React.FC<Props> = ({
 
   const portalNames = Object.keys(config.portals || {});
   const credStatusMap = config.portal_credentials_status || {};
+  const vaultStatus = config.vault_status || {
+    initialized: false,
+    unlocked: false,
+    locked: false,
+    keyring_slot_present: false,
+    keyring_available: false,
+    plaintext_legacy_count: 0,
+    vault_file: "config/credentials.local.enc",
+  };
   const providerHealthMap = config.provider_health || {};
   const keyedProviders = Object.entries(providerHealthMap).filter(
     ([name, info]: [string, any]) => name !== "mock" && Boolean(info?.key_env)
@@ -99,9 +124,22 @@ export const ConfigTab: React.FC<Props> = ({
   const handleCredSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!credEmail.trim() || !credPassword) return;
-    await onSaveCredentials(credPortal, credEmail.trim(), credPassword);
+    await onSaveCredentials(credPortal, credEmail.trim(), credPassword, undefined, rememberInKeyring);
     setCredEmail("");
     setCredPassword("");
+  };
+
+  const handleVaultSetupOrUnlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!vaultPassphrase) return;
+    if (vaultStatus.locked) {
+      await onUnlockVault(vaultPassphrase, rememberInKeyring);
+    } else {
+      await onSetupVault(vaultPassphrase, vaultCurrentPassphrase || undefined, rememberInKeyring);
+    }
+    setVaultPassphrase("");
+    setVaultCurrentPassphrase("");
+    setShowRotateVault(false);
   };
 
   const handlePortalSubmit = async (e: React.FormEvent) => {
@@ -128,20 +166,154 @@ export const ConfigTab: React.FC<Props> = ({
     <div className="space-y-6">
       {/* Local-Only Portal Credentials Setup + Custom Portals */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <form
-          onSubmit={handleCredSubmit}
-          className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 text-xs space-y-4"
-        >
-          <div>
-            <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
-              <KeyRound className="h-4 w-4 text-emerald-400" /> Local-Only Portal Credentials Vault
-            </h3>
-            <p className="mt-1 text-slate-400">
-              Saved locally to gitignored <code>config/credentials.local.yaml</code> (<code>chmod 600</code>). Never
-              synced online, committed, or sent to LLMs.
-            </p>
+        <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 text-xs space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
+                <KeyRound className="h-4 w-4 text-emerald-400" /> Encrypted Portal Credentials Vault
+              </h3>
+              <p className="mt-1 text-slate-400">
+                Dual-slot AES-256-GCM vault (<code>{vaultStatus.vault_file}</code>, <code>chmod 600</code>): portable
+                Master Passphrase + optional OS Keychain cache. Never sent to LLMs or synced online.
+              </p>
+            </div>
+            <span
+              className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
+                vaultStatus.locked
+                  ? "bg-rose-950 text-rose-300"
+                  : vaultStatus.unlocked
+                    ? "bg-emerald-950 text-emerald-300"
+                    : "bg-amber-950 text-amber-300"
+              }`}
+            >
+              {vaultStatus.locked
+                ? "LOCKED"
+                : vaultStatus.unlocked
+                  ? "ENCRYPTED & UNLOCKED"
+                  : "UNINITIALIZED"}
+            </span>
           </div>
 
+          {/* Vault Passphrase Setup / Unlock / Lock Panel */}
+          <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 space-y-2.5">
+            {(!vaultStatus.initialized || vaultStatus.locked || showRotateVault) && (
+              <form onSubmit={handleVaultSetupOrUnlock} className="space-y-2.5">
+                <div className="font-semibold text-slate-200 flex items-center gap-1.5">
+                  {vaultStatus.locked ? (
+                    <>
+                      <Unlock className="h-3.5 w-3.5 text-amber-400" />
+                      Unlock Encrypted Vault (enter Master Passphrase)
+                    </>
+                  ) : vaultStatus.initialized ? (
+                    <>
+                      <Lock className="h-3.5 w-3.5 text-sky-400" />
+                      Rotate Master Passphrase
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="h-3.5 w-3.5 text-emerald-400" />
+                      Set Master Passphrase &amp; Encrypt Local Credentials
+                      {vaultStatus.plaintext_legacy_count > 0 && (
+                        <span className="text-amber-300 font-normal">
+                          (auto-migrates {vaultStatus.plaintext_legacy_count} plaintext entry)
+                        </span>
+                      )}
+                    </>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {showRotateVault && vaultStatus.locked && (
+                    <input
+                      type="password"
+                      value={vaultCurrentPassphrase}
+                      onChange={(e) => setVaultCurrentPassphrase(e.target.value)}
+                      placeholder="Current passphrase"
+                      autoComplete="current-password"
+                      className="flex-1 min-w-[150px] rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-white"
+                    />
+                  )}
+                  <input
+                    type="password"
+                    value={vaultPassphrase}
+                    onChange={(e) => setVaultPassphrase(e.target.value)}
+                    placeholder={
+                      vaultStatus.locked ? "Enter Master Passphrase" : "New Master Passphrase (min 8 chars)"
+                    }
+                    autoComplete="new-password"
+                    className="flex-1 min-w-[180px] rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-white"
+                  />
+                  <button
+                    type="submit"
+                    disabled={busy || (!vaultStatus.locked && vaultPassphrase.length < 8) || !vaultPassphrase}
+                    className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                  >
+                    {vaultStatus.locked ? "Unlock Vault" : vaultStatus.initialized ? "Update Passphrase" : "Encrypt & Initialize"}
+                  </button>
+                  {showRotateVault && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowRotateVault(false);
+                        setVaultPassphrase("");
+                        setVaultCurrentPassphrase("");
+                      }}
+                      className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-slate-300 hover:bg-slate-800"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+                <label className="flex items-center gap-2 text-[11px] text-slate-400">
+                  <input
+                    type="checkbox"
+                    checked={rememberInKeyring}
+                    onChange={(e) => setRememberInKeyring(e.target.checked)}
+                    className="accent-indigo-500"
+                  />
+                  Cache wrapped unlock key in OS Keychain ({vaultStatus.keyring_available ? "available" : "unavailable on this OS"})
+                </label>
+              </form>
+            )}
+
+            {vaultStatus.initialized && vaultStatus.unlocked && !showRotateVault && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="text-slate-300">
+                  OS Keychain slot:{" "}
+                  <strong>{vaultStatus.keyring_slot_present ? "ACTIVE (zero-prompt unlock)" : "OFF (RAM-only passphrase)"}</strong>
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setShowRotateVault(true)}
+                    className="rounded border border-slate-700 px-2 py-1 text-slate-200 hover:bg-slate-800"
+                  >
+                    Change Passphrase
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onLockVault(false)}
+                    className="rounded border border-amber-700/70 bg-amber-950/50 px-2 py-1 text-amber-200 hover:bg-amber-900/60"
+                  >
+                    Lock Session
+                  </button>
+                  {vaultStatus.keyring_slot_present && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onLockVault(true)}
+                      className="rounded border border-rose-700/70 bg-rose-950/50 px-2 py-1 text-rose-200 hover:bg-rose-900/60"
+                    >
+                      Clear Keychain Cache
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <form onSubmit={handleCredSubmit} className="space-y-3">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <label className="space-y-1">
               <span className="text-slate-400">Portal</span>
@@ -183,14 +355,16 @@ export const ConfigTab: React.FC<Props> = ({
 
           <button
             type="submit"
-            disabled={busy || !credEmail.trim() || !credPassword}
+            disabled={busy || vaultStatus.locked || !credEmail.trim() || !credPassword}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
           >
             <Save className="h-3.5 w-3.5" /> Save Local Credentials
           </button>
+          </form>
 
           <div className="space-y-1.5 pt-2">
             {Object.entries(credStatusMap).map(([portal, st]: [string, any]) => {
+              const isLocked = st.password_status === "LOCKED";
               const isSet = st.email_status === "SET" && st.password_status === "SET";
               const testRes = credTestResults[portal];
               const isTesting = testingPortal === portal;
@@ -202,14 +376,21 @@ export const ConfigTab: React.FC<Props> = ({
                       <span className="ml-2 font-mono text-slate-400">
                         Email: {st.email_status} • Password: {st.password_status}
                       </span>
+                      {st.source && st.source !== "none" && (
+                        <span className="ml-2 font-mono text-[10px] text-slate-500">[{st.source}]</span>
+                      )}
                     </div>
                     <div className="flex items-center gap-2">
                       <span
                         className={`rounded px-2 py-0.5 font-semibold ${
-                          isSet ? "bg-emerald-950 text-emerald-300" : "bg-amber-950 text-amber-300"
+                          isLocked
+                            ? "bg-rose-950 text-rose-300"
+                            : isSet
+                              ? "bg-emerald-950 text-emerald-300"
+                              : "bg-amber-950 text-amber-300"
                         }`}
                       >
-                        {isSet ? "SET" : "NOT SET"}
+                        {isLocked ? "LOCKED" : isSet ? "SET" : "NOT SET"}
                       </span>
                       {isSet && (
                         <>
@@ -266,7 +447,7 @@ export const ConfigTab: React.FC<Props> = ({
               );
             })}
           </div>
-        </form>
+        </div>
 
         {/* Dynamic Portal Builder */}
         <form

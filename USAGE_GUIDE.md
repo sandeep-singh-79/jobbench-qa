@@ -18,10 +18,9 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
    - **Master CV:** Should show `READY` (`data/master_cv.docx`).
    - **ego-lite:** Should show `READY` once `ego lite.app` onboarding is completed.
    - **Portal Creds:** Click **Configure Credentials & Portals →** to jump straight to **Tab 5**.
-3. **Enter Local-Only Portal Credentials (Tab 5 → `Local-Only Portal Credentials Vault`):**
-   - Select a portal (`linkedin`, `naukri`, `indeed`, or any custom portal you added).
-   - Enter your **Email / Username** and **Password**.
-   - Click **Save Local Credentials**. Credentials are written strictly to gitignored `config/credentials.local.yaml` with `chmod 600` permissions, never synced online, and never returned in API responses (only `SET` / `NOT SET` is shown).
+3. **Set Master Passphrase & Enter Local-Only Portal Credentials (Tab 5 → `Encrypted Portal Credentials Vault`):**
+   - Set a **Master Passphrase** (min 8 chars) and click **Encrypt & Initialize** (leave **Cache wrapped unlock key in OS Keychain** checked for zero-prompt daily runs on this Mac). Any existing plaintext passwords in `config/credentials.local.yaml` are automatically migrated into AES-256-GCM encrypted `config/credentials.local.enc` (`chmod 600`) and scrubbed from YAML.
+   - Select a portal (`linkedin`, `naukri`, `indeed`, or any custom portal you added), enter your **Email / Username** and **Password**, and click **Save Local Credentials**. Credentials are never synced online or returned in API responses (only `SET` / `NOT SET` / `LOCKED` is shown).
    - Click **Test Sign-In** next to any `SET` portal to verify login inside an isolated `ego-browser` Space (if 2FA/CAPTCHA verification is triggered, complete it in the open `ego-browser` window so the session cookies persist in that Space).
 4. **Add Extra Portals to Scrape (Tab 5 → `Add / Configure Scrape Portals`):**
    - Enter a **Portal Name / Slug** (e.g., `instahyre`, `wellfound`, `cutshort`).
@@ -35,9 +34,10 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
 ### Option B: Interactive Setup via CLI
 ```bash
 .venv/bin/python -m src.cli setup
+.venv/bin/python -m src.cli vault status
 .venv/bin/python -m src.cli doctor
 ```
-`setup` auto-wires `config/config.yaml`, lets you enter masked portal passwords (`hide_input=True`), and lets you register new portals from the terminal.
+`setup` auto-wires `config/config.yaml`, initializes the dual-slot AES-256-GCM encrypted vault (`passphrase` + optional OS Keychain cache, migrating any legacy plaintext entries), lets you enter masked portal passwords (`hide_input=True`), and lets you register new portals from the terminal. Use `.venv/bin/python -m src.cli vault unlock|lock|setup` anytime.
 
 ---
 
@@ -121,7 +121,7 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
 ---
 
 ### Tab 5 — `Config & Permissions`
-- **Local-Only Portal Credentials Vault:** Add, **Test Sign-In** (against `ego-browser` Space), rotate, or clear local portal logins (`config/credentials.local.yaml`, `chmod 600`).
+- **Encrypted Portal Credentials Vault:** Set/rotate Master Passphrase, unlock after migrating users, lock session or clear OS Keychain cache, and add / **Test Sign-In** / clear encrypted local portal logins (`config/credentials.local.enc`, `chmod 600`).
 - **AI Model Provider API Keys Vault:** Set, **Verify** (`/models` read-only check), or clear API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `NINE_ROUTER_API_KEY`) directly in gitignored `.env` (`chmod 600`), never returned in HTTP responses.
 - **Add / Configure Scrape Portals:** Add, tune, or delete job portals (`config/config.yaml`).
 - **Review Gate, Budget & Token Management:** Adjust `review_threshold`, `max_review_loops`, `dry_run`, and budget guardrails (`daily_usd_cap`, `monthly_usd_cap`, `max_tokens_per_job`, `soft_downgrade_pct`, `hard_stop_at_cap`), plus inspect **Tier & Per-Stage Model Routing** (`discover` on Flash, `generate`/`review` on Sonnet, `escalate` on Opus).

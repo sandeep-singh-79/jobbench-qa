@@ -66,6 +66,23 @@ class PortalCredentialsRequest(BaseModel):
     portal: str = Field(min_length=1, max_length=64)
     email: str = Field(min_length=1, max_length=254)
     password: str = Field(min_length=1, max_length=512)
+    passphrase: str | None = Field(default=None, max_length=256)
+    remember_in_keyring: bool = True
+
+
+class VaultSetupRequest(BaseModel):
+    passphrase: str = Field(min_length=8, max_length=256)
+    current_passphrase: str | None = Field(default=None, max_length=256)
+    remember_in_keyring: bool = True
+
+
+class VaultUnlockRequest(BaseModel):
+    passphrase: str = Field(min_length=1, max_length=256)
+    remember_in_keyring: bool = True
+
+
+class VaultLockRequest(BaseModel):
+    clear_keyring_slot: bool = False
 
 
 class ProviderKeyRequest(BaseModel):

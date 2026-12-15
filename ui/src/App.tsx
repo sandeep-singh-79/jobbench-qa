@@ -534,10 +534,27 @@ export default function App() {
                 await api.updateThresholds(payload);
               }, "Thresholds saved to config.yaml.")
             }
-            onSaveCredentials={(portal, email, password) =>
+            onSaveCredentials={(portal, email, password, passphrase, rememberInKeyring) =>
               runAction(async () => {
-                await api.saveCredentials(portal, email, password);
-              }, `Saved local credentials for ${portal} (chmod 600).`)
+                await api.saveCredentials(portal, email, password, passphrase, rememberInKeyring);
+              }, `Saved encrypted local credentials for ${portal} (chmod 600).`)
+            }
+            onSetupVault={(passphrase, currentPassphrase, rememberInKeyring) =>
+              runAction(async () => {
+                const res = await api.setupVault(passphrase, currentPassphrase, rememberInKeyring);
+                const mig = res?.vault_status?.migrated_legacy_count ?? 0;
+                return `Encrypted vault ready${mig ? ` (migrated ${mig} legacy plaintext portal entry)` : ""}.`;
+              }, "Encrypted vault configured.")
+            }
+            onUnlockVault={(passphrase, rememberInKeyring) =>
+              runAction(async () => {
+                await api.unlockVault(passphrase, rememberInKeyring);
+              }, "Encrypted vault unlocked.")
+            }
+            onLockVault={(clearKeyringSlot) =>
+              runAction(async () => {
+                await api.lockVault(clearKeyringSlot);
+              }, clearKeyringSlot ? "Vault locked and OS Keychain slot cleared." : "Vault locked in memory.")
             }
             onTestCredentials={async (portal) => {
               let result: any = null;

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -115,10 +117,28 @@ class EgoLiteScraper:
         slug = portal_name.strip().lower().replace("-", "_").replace(" ", "_")
         portal_cfg = self.cfg.portals.get(slug)
         space = (portal_cfg.ego_space if portal_cfg and portal_cfg.ego_space else f"job-ops-{slug}")
-        email, password = get_portal_credentials(slug, self.cfg)
         logger = get_subtask_logger(self.cfg.storage.log_file)
+        from src.vault import VaultLockedError, get_vault_portals
 
+        try:
+            email, password = get_portal_credentials(slug, self.cfg)
+        except (VaultLockedError, RuntimeError, OSError):
+            email, password = "", ""
         if not email or not password:
+            try:
+                get_vault_portals(self.cfg)
+            except VaultLockedError:
+                res = {
+                    "portal": slug,
+                    "ok": False,
+                    "status": "vault_locked",
+                    "space": space,
+                    "login_url": PORTAL_LOGIN_URLS.get(slug, ""),
+                    "final_url": "",
+                    "message": "Encrypted credential vault is locked. Unlock it with your Master Passphrase in Tab 5 or CLI.",
+                }
+                logger.log("credential_test", step="auth", status="error", details={"portal": slug, "status": res["status"]})
+                return res
             res = {
                 "portal": slug,
                 "ok": False,
@@ -177,9 +197,17 @@ class EgoLiteScraper:
 
         space_json = json.dumps(space)
         url_json = json.dumps(login_url)
-        email_json = json.dumps(email)
-        password_json = json.dumps(password)
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tmp:
+            json.dump({"email": email, "password": password}, tmp)
+            cred_tmp_path = Path(tmp.name)
+        os.chmod(cred_tmp_path, 0o600)
+        cred_tmp_json = json.dumps(str(cred_tmp_path))
+
         script = (
+            "const fs = await import('node:fs');\n"
+            f"const CRED_FILE = {cred_tmp_json};\n"
+            "const { email: CREDS_EMAIL, password: CREDS_PASSWORD } = JSON.parse(fs.readFileSync(CRED_FILE, 'utf8'));\n"
+            "try { fs.unlinkSync(CRED_FILE); } catch (e) {}\n"
             f"const SPACE = {space_json};\n"
             f"const LOGIN_URL = {url_json};\n"
             + _space_acquire_js("SPACE")
@@ -215,17 +243,17 @@ class EgoLiteScraper:
             "  await task.handOff();\n"
             "  result = { outcome: 'form_not_found', finalUrl: preState.url, detail: 'Login form fields not detected; handed off browser Space to user.' };\n"
             "} else {\n"
-            f"  await page.fill('[data-ego-auth=\"user\"]', {email_json});\n"
+            "  await page.fill('[data-ego-auth=\"user\"]', CREDS_EMAIL);\n"
             "  if (!preState.hasPw) {\n"
             "    await page.click('[data-ego-auth=\"submit\"]');\n"
             "    try { await page.waitForSelector('input[type=\"password\"]', { timeout: 6000 }); } catch (e) {}\n"
             "    const step2 = await tagFields();\n"
             "    if (step2.hasPw) {\n"
-            f"      await page.fill('[data-ego-auth=\"pass\"]', {password_json});\n"
+            "      await page.fill('[data-ego-auth=\"pass\"]', CREDS_PASSWORD);\n"
             "      if (step2.hasBtn) await page.click('[data-ego-auth=\"submit\"]');\n"
             "    }\n"
             "  } else {\n"
-            f"    await page.fill('[data-ego-auth=\"pass\"]', {password_json});\n"
+            "    await page.fill('[data-ego-auth=\"pass\"]', CREDS_PASSWORD);\n"
             "    await page.click('[data-ego-auth=\"submit\"]');\n"
             "  }\n"
             "  try {\n"
@@ -276,6 +304,7 @@ class EgoLiteScraper:
                 "message": str(parsed.get("detail", "Login check completed.")),
             }
         except (RuntimeError, json.JSONDecodeError, OSError) as exc:
+            err_txt = str(exc).replace(password, "[REDACTED]").replace(email, "[REDACTED]")
             res = {
                 "portal": slug,
                 "ok": False,
@@ -283,8 +312,10 @@ class EgoLiteScraper:
                 "space": space,
                 "login_url": login_url,
                 "final_url": "",
-                "message": f"Browser login test error: {exc}",
+                "message": f"Browser login test error: {err_txt}",
             }
+        finally:
+            cred_tmp_path.unlink(missing_ok=True)
 
         logger.log(
             "credential_test",

@@ -4,7 +4,9 @@
 !.env.example
 config/config.yaml
 config/credentials.local.yaml
+config/credentials.local.enc
 config/*.local.yaml
+config/*.enc
 MEMORY.md
 USER.md
 MOVE_TO_ANOTHER_USER.md

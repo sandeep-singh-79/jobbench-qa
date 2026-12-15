@@ -119,8 +119,37 @@ export const api = {
   getConfig: () => req<any>("/api/config"),
   updateThresholds: (payload: Record<string, unknown>) =>
     req<any>("/api/config/thresholds", { method: "PUT", body: JSON.stringify(payload) }),
-  saveCredentials: (portal: string, email: string, password: string) =>
-    req<any>("/api/credentials", { method: "PUT", body: JSON.stringify({ portal, email, password }) }),
+  saveCredentials: (
+    portal: string,
+    email: string,
+    password: string,
+    passphrase?: string,
+    remember_in_keyring = true
+  ) =>
+    req<any>("/api/credentials", {
+      method: "PUT",
+      body: JSON.stringify({ portal, email, password, passphrase: passphrase || undefined, remember_in_keyring }),
+    }),
+  getVaultStatus: () => req<any>("/api/vault/status"),
+  setupVault: (passphrase: string, current_passphrase?: string, remember_in_keyring = true) =>
+    req<any>("/api/vault/setup", {
+      method: "POST",
+      body: JSON.stringify({
+        passphrase,
+        current_passphrase: current_passphrase || undefined,
+        remember_in_keyring,
+      }),
+    }),
+  unlockVault: (passphrase: string, remember_in_keyring = true) =>
+    req<any>("/api/vault/unlock", {
+      method: "POST",
+      body: JSON.stringify({ passphrase, remember_in_keyring }),
+    }),
+  lockVault: (clear_keyring_slot = false) =>
+    req<any>("/api/vault/lock", {
+      method: "POST",
+      body: JSON.stringify({ clear_keyring_slot }),
+    }),
   testCredentials: (portal: string) =>
     req<any>(`/api/credentials/${encodeURIComponent(portal)}/test`, { method: "POST" }),
   deleteCredentials: (portal: string) =>

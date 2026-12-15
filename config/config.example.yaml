@@ -15,7 +15,8 @@ storage:
   db_path: "data/state.db"
   staging_dir: "staging"
   log_file: "data/logs/events.jsonl"
-  credentials_file: "config/credentials.local.yaml"   # Optional gitignored local-only creds (or use .env)
+  credentials_file: "config/credentials.local.yaml"   # Legacy gitignored fallback; migrated automatically once vault is unlocked
+  vault_file: "config/credentials.local.enc"          # Dual-slot AES-256-GCM encrypted vault (Passphrase + OS Keyring)
   memory_file: "MEMORY.md"
   user_file: "USER.md"
 

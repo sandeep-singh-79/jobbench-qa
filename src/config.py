@@ -169,6 +169,7 @@ class StorageSection(BaseModel):
     staging_dir: str = "staging"
     log_file: str = "data/logs/events.jsonl"
     credentials_file: str = "config/credentials.local.yaml"
+    vault_file: str = "config/credentials.local.enc"
     memory_file: str = "MEMORY.md"
     user_file: str = "USER.md"
 
@@ -332,13 +333,27 @@ def get_portal_credentials(
     cfg: AppConfig,
     env_path: Path | None = None,
 ) -> tuple[str, str]:
-    """Read local-only portal credentials for ego-lite login. NEVER pass to LLMs or logs."""
+    """Read local-only portal credentials from env, encrypted vault, or legacy YAML. NEVER pass to LLMs or logs."""
+    from src.vault import VaultLockedError, get_vault_portals
+
     env = load_env_dict(env_path)
     prefix = (cfg.portals.get(portal_name).credentials_env_prefix if portal_name in cfg.portals else "") or portal_name.upper()
     email = env.get(f"{prefix}_EMAIL", "").strip()
     password = env.get(f"{prefix}_PASSWORD", "").strip()
     if email and password:
         return email, password
+
+    vault_creds: dict[str, str] = {}
+    try:
+        vault_creds = get_vault_portals(cfg).get(portal_name, {})
+    except VaultLockedError:
+        vault_creds = {}
+    if vault_creds.get("email") and vault_creds.get("password"):
+        return (
+            email or str(vault_creds.get("email", "")).strip(),
+            password or str(vault_creds.get("password", "")).strip(),
+        )
+
     file_creds = _load_local_credentials_file(cfg).get(portal_name, {})
     return (
         email or file_creds.get("email", "").strip(),
@@ -347,19 +362,54 @@ def get_portal_credentials(
 
 
 def check_portal_credentials_status(cfg: AppConfig, env_path: Path | None = None) -> dict[str, dict[str, str]]:
-    """Return ONLY SET / NOT SET status for portal credentials — never return secrets."""
-    file_portals = set(_load_local_credentials_file(cfg).keys())
+    """Return ONLY SET / NOT SET / LOCKED status for portal credentials — never return secrets."""
+    from src.vault import VaultLockedError, get_vault_portal_index, get_vault_portals
+
+    env = load_env_dict(env_path)
+    file_creds = _load_local_credentials_file(cfg)
+    vault_locked = False
+    vault_portals: dict[str, dict[str, str]] = {}
+    vault_index = set(get_vault_portal_index(cfg))
+    try:
+        vault_portals = get_vault_portals(cfg)
+        vault_index |= set(vault_portals.keys())
+    except VaultLockedError:
+        vault_locked = True
+
+    file_portals = set(file_creds.keys()) | vault_index
     configured_portals = {
         name for name, p in cfg.portals.items() if p.auth_mode != "public" or name in file_portals
     }
     all_names = sorted(configured_portals | file_portals | {"linkedin", "naukri", "indeed"})
     result: dict[str, dict[str, str]] = {}
     for portal_name in all_names:
-        email, password = get_portal_credentials(portal_name, cfg, env_path=env_path)
+        prefix = (cfg.portals.get(portal_name).credentials_env_prefix if portal_name in cfg.portals else "") or portal_name.upper()
+        e_env = env.get(f"{prefix}_EMAIL", "").strip()
+        p_env = env.get(f"{prefix}_PASSWORD", "").strip()
+        if e_env and p_env:
+            result[portal_name] = {"email_status": "SET", "password_status": "SET", "source": "env"}
+            continue
+        if portal_name in vault_portals and vault_portals[portal_name].get("password"):
+            result[portal_name] = {
+                "email_status": "SET" if vault_portals[portal_name].get("email") else "NOT SET",
+                "password_status": "SET",
+                "source": "encrypted_vault",
+            }
+            continue
+        if vault_locked and portal_name in vault_index:
+            result[portal_name] = {
+                "email_status": "LOCKED",
+                "password_status": "LOCKED",
+                "source": "encrypted_vault_locked",
+            }
+            continue
+        leg = file_creds.get(portal_name, {})
+        email = e_env or leg.get("email", "").strip()
+        password = p_env or leg.get("password", "").strip()
         result[portal_name] = {
             "email_status": "SET" if email else "NOT SET",
             "password_status": "SET" if password else "NOT SET",
-            "source": "env_or_local_yaml" if (email and password) else "none",
+            "source": "local_yaml_plaintext" if (email and password) else "none",
         }
     return result
 
@@ -369,13 +419,31 @@ def save_portal_credentials(
     email: str,
     password: str,
     cfg: AppConfig,
+    *,
+    passphrase: str | None = None,
+    remember_in_keyring: bool = True,
 ) -> Path:
-    """Persist portal credentials ONLY in gitignored local YAML with 0600 permissions."""
+    """Persist portal credentials in encrypted vault (when initialized/passphrase given) or local YAML fallback (0600)."""
+    from src.vault import load_vault_envelope, setup_or_rotate_vault, upsert_vault_portal
+
     slug = re.sub(r"[^a-z0-9_]+", "_", portal_name.strip().lower()).strip("_")
     if not slug:
         raise ValueError("Invalid portal name.")
     if not email.strip() or not password:
         raise ValueError("Both email/username and password are required.")
+
+    vault_path = resolve_path(cfg.storage.vault_file)
+    if passphrase:
+        if load_vault_envelope(vault_path) is None:
+            setup_or_rotate_vault(cfg, passphrase, remember_in_keyring=remember_in_keyring)
+        else:
+            from src.vault import unlock_vault
+
+            unlock_vault(cfg, passphrase, remember_in_keyring=remember_in_keyring)
+        return upsert_vault_portal(cfg, slug, email.strip(), password)
+
+    if load_vault_envelope(vault_path) is not None:
+        return upsert_vault_portal(cfg, slug, email.strip(), password)
 
     cred_path = resolve_path(cfg.storage.credentials_file)
     cred_path.parent.mkdir(parents=True, exist_ok=True)
@@ -400,20 +468,26 @@ def save_portal_credentials(
 
 
 def delete_portal_credentials(portal_name: str, cfg: AppConfig) -> bool:
-    """Remove locally stored credentials for a portal from gitignored credentials.local.yaml."""
+    """Remove locally stored credentials from encrypted vault and/or legacy credentials.local.yaml."""
+    from src.vault import delete_vault_portal, load_vault_envelope
+
     slug = re.sub(r"[^a-z0-9_]+", "_", portal_name.strip().lower()).strip("_")
+    removed = False
+    vault_path = resolve_path(cfg.storage.vault_file)
+    if load_vault_envelope(vault_path) is not None:
+        removed = delete_vault_portal(cfg, slug) or removed
+
     cred_path = resolve_path(cfg.storage.credentials_file)
-    if not cred_path.exists():
-        return False
-    existing = yaml.safe_load(cred_path.read_text(encoding="utf-8")) or {}
-    portals_block = existing.get("portals")
-    if isinstance(portals_block, dict) and slug in portals_block:
-        del portals_block[slug]
-        existing["portals"] = portals_block
-        cred_path.write_text(yaml.safe_dump(existing, sort_keys=False), encoding="utf-8")
-        os.chmod(cred_path, 0o600)
-        return True
-    return False
+    if cred_path.exists():
+        existing = yaml.safe_load(cred_path.read_text(encoding="utf-8")) or {}
+        portals_block = existing.get("portals")
+        if isinstance(portals_block, dict) and slug in portals_block:
+            del portals_block[slug]
+            existing["portals"] = portals_block
+            cred_path.write_text(yaml.safe_dump(existing, sort_keys=False), encoding="utf-8")
+            os.chmod(cred_path, 0o600)
+            removed = True
+    return removed
 
 
 def upsert_portal_config(
@@ -456,9 +530,12 @@ def delete_portal_config(
 
 def redact_config_for_ui(cfg: AppConfig, env_path: Path | None = None) -> dict[str, Any]:
     """Return config representation safe for UI/API inspection (no secret values)."""
+    from src.vault import get_vault_status
+
     data = cfg.model_dump()
     data["provider_health"] = check_provider_health(cfg, env_path=env_path)
     data["portal_credentials_status"] = check_portal_credentials_status(cfg, env_path=env_path)
+    data["vault_status"] = get_vault_status(cfg)
     return data
 
 
