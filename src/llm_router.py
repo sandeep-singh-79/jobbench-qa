@@ -499,7 +499,9 @@ class LLMRouter:
                 )
             resp.raise_for_status()
             data = resp.json()
-        text = data["choices"][0]["message"]["content"]
+        text = (data["choices"][0]["message"].get("content") or "").strip()
+        if not text:
+            raise ValueError(f"Empty response content from {prov.label} ({model_id})")
         usage = data.get("usage", {})
         return text, int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0))
 
