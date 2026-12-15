@@ -75,7 +75,14 @@ class EgoLiteScraper:
         binary = self.resolve_binary() or "ego-browser"
         proc = subprocess.run([binary, "nodejs"], input=script, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
-            raise RuntimeError(f"{binary} failed: {proc.stderr.strip() or proc.stdout.strip()}")
+            err = proc.stderr.strip() or proc.stdout.strip()
+            if "hiservices-xpcservice" in err or "default agent sandbox" in err:
+                raise RuntimeError(
+                    "ego-browser cannot launch from inside the agent sandbox (macOS XPC blocked). "
+                    "Start the Web UI from your native macOS Terminal (.venv/bin/python -m src.cli ui) "
+                    "to use Test Sign-In and Prefill. Details: " + err
+                )
+            raise RuntimeError(f"{binary} failed: {err}")
         # ego-browser nodejs emits console.log output to stderr in v2.3.x
         return f"{proc.stdout}\n{proc.stderr}".strip()
 
@@ -179,11 +186,12 @@ class EgoLiteScraper:
             + "const pages = await task.pages();\n"
             "const page = pages[0] || task.page('p1');\n"
             "await page.goto(LOGIN_URL);\n"
+            "await page.waitForSelector('input', { timeout: 6000 }).catch(() => {});\n"
             "const tagFields = async () => await page.evaluate(() => {\n"
             "  const isVisible = (el) => Boolean(el && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0));\n"
-            "  const pw = Array.from(document.querySelectorAll('input[type=\"password\"]')).find(isVisible);\n"
-            "  const u = Array.from(document.querySelectorAll('input[type=\"email\"], input[name=\"session_key\"], input[name=\"username\"], input[id*=\"email\"], input[id*=\"username\"], input[type=\"text\"]')).find(isVisible);\n"
-            "  const btn = Array.from(document.querySelectorAll('button[type=\"submit\"], input[type=\"submit\"], button.loginButton, button[data-litms-control-urn*=\"login\"]')).find(isVisible);\n"
+            "  const pw = Array.from(document.querySelectorAll('input[type=\"password\"], input[placeholder*=\"password\" i]')).find(isVisible);\n"
+            "  const u = Array.from(document.querySelectorAll('input[type=\"email\"], input[name=\"session_key\"], input[name=\"username\"], input[id*=\"email\" i], input[id*=\"username\" i], input[placeholder*=\"email\" i], input[placeholder*=\"username\" i], input[type=\"text\"]')).find(isVisible);\n"
+            "  const btn = Array.from(document.querySelectorAll('button[type=\"submit\"], input[type=\"submit\"], button.loginButton, button[data-litms-control-urn*=\"login\"], form button')).find((el) => isVisible(el) && (!el.closest('form') || /login|log in|sign in|continue|next/i.test((el.innerText || el.value || '').trim()) || el.type === 'submit'));\n"
             "  document.querySelectorAll('[data-ego-auth]').forEach((el) => el.removeAttribute('data-ego-auth'));\n"
             "  if (u) u.setAttribute('data-ego-auth', 'user');\n"
             "  if (pw) pw.setAttribute('data-ego-auth', 'pass');\n"
