@@ -85,6 +85,14 @@ def doctor(
         f"soft_downgrade={int(cfg.budget.soft_downgrade_pct * 100)}%)"
     )
     console.print(f"ego-lite installed: {'YES' if EgoLiteScraper.is_available() else 'NO (fallback/dry-run available)'}")
+    from src.google_oauth import get_google_oauth_status
+
+    g_st = get_google_oauth_status(cfg)
+    console.print(
+        f"Google Backend: [cyan]{g_st['resolved_backend']}[/cyan] "
+        f"(configured={g_st['configured_backend']}, cli_shims={'YES' if g_st['cli_available'] else 'NO'}, "
+        f"oauth_connected={'YES' if g_st['connected'] else 'NO'})"
+    )
 
 
 @app.command()
@@ -404,6 +412,70 @@ def vault(
         console.print_json(json.dumps(res))
     else:
         raise typer.BadParameter("Action must be one of: status, setup, unlock, lock.")
+
+
+@app.command(name="google-auth")
+def google_auth(
+    client_secret_file: Annotated[
+        Path | None,
+        typer.Option("--client-secret-file", help="Path to Google Cloud OAuth Desktop client_secret_*.json"),
+    ] = None,
+    backend: Annotated[
+        str | None,
+        typer.Option("--backend", help="Set google_drive.backend: auto | cli | api"),
+    ] = None,
+    config_path: Annotated[Path | None, typer.Option("--config")] = None,
+) -> None:
+    """Connect Google Drive & Sheets via PKCE loopback OAuth and save encrypted refresh token in vault."""
+    from src.config import save_google_backend
+    from src.google_oauth import (
+        get_google_oauth_status,
+        start_google_oauth_loopback,
+        wait_for_oauth_flow,
+    )
+    from src.vault import VaultLockedError, get_vault_status, unlock_vault
+
+    cfg = load_config(config_path)
+    if backend is not None:
+        cfg = save_google_backend(backend, cfg, config_path=config_path)
+        console.print(f"[green]Google backend set to:[/green] {cfg.google_drive.backend}")
+
+    vst = get_vault_status(cfg)
+    if not vst["initialized"]:
+        raise typer.BadParameter("Initialize the encrypted vault first via 'job-ops vault setup' or Tab 5.")
+    if vst["locked"]:
+        pw = typer.prompt("Vault Master Passphrase to unlock", hide_input=True)
+        unlock_vault(cfg, pw)
+
+    raw_json = ""
+    client_id = ""
+    client_secret = ""
+    if client_secret_file is not None:
+        raw_json = client_secret_file.read_text(encoding="utf-8")
+    else:
+        st = get_google_oauth_status(cfg)
+        if not st["client_configured"]:
+            json_or_id = typer.prompt("Path to client_secret_*.json (or paste Google Client ID)").strip()
+            p = Path(json_or_id).expanduser()
+            if p.exists() and p.is_file():
+                raw_json = p.read_text(encoding="utf-8")
+            else:
+                client_id = json_or_id
+                client_secret = typer.prompt("Google OAuth Client Secret", hide_input=True).strip()
+
+    try:
+        started = start_google_oauth_loopback(cfg, raw_json=raw_json, client_id=client_id, client_secret=client_secret)
+    except VaultLockedError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    auth_url = started["auth_url"]
+    console.print(f"\n[cyan]Opening Google consent screen in browser:[/cyan]\n{auth_url}\n")
+    typer.launch(auth_url)
+    res = wait_for_oauth_flow(timeout_seconds=240)
+    if res.get("error"):
+        raise typer.Exit(code=1)
+    console.print("[green]Google Drive & Sheets connected and encrypted in vault.[/green]")
+    console.print_json(json.dumps(get_google_oauth_status(cfg)))
 
 
 if __name__ == "__main__":

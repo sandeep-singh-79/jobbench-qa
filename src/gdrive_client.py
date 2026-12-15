@@ -3,17 +3,33 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import re
 import subprocess
 import tempfile
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
-from src.config import AppConfig, ensure_within_dir, load_env_dict, resolve_path
+import httpx
+
+from src.config import (
+    AppConfig,
+    ensure_within_dir,
+    load_env_dict,
+    resolve_google_backend,
+    resolve_path,
+)
+from src.google_oauth import get_google_access_token
 from src.permissions import assert_permitted
 from src.state_db import _extract_date_iso, today_date_str
+
+DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
+DRIVE_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3"
+SHEETS_API_BASE = "https://sheets.googleapis.com/v4/spreadsheets"
 
 
 def format_report_tab_name(date_str: str | None = None) -> str:
@@ -55,6 +71,94 @@ class GoogleDriveClient:
             raise RuntimeError(f"Command failed ({' '.join(cmd)}): {err_msg}")
         raise RuntimeError(f"Command failed ({' '.join(cmd)})")
 
+    def _use_api_backend(self) -> bool:
+        """Select direct Drive/Sheets REST API vs CLI (respecting test _run_cli monkeypatches)."""
+        if getattr(self.cfg.google_drive, "backend", "auto") == "api":
+            return True
+        if getattr(type(self), "_run_cli", None) is not _DEFAULT_RUN_CLI:
+            return False
+        return resolve_google_backend(self.cfg) == "api"
+
+    def _api_request(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: Any | None = None,
+        content: bytes | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = 30.0,
+    ) -> httpx.Response:
+        """Execute an authenticated Google REST API request with 401 refresh and 429/5xx retry."""
+        backoff_seconds = (3.0, 6.0, 12.0)
+        refreshed = False
+        token = get_google_access_token(self.cfg)
+
+        for attempt in range(len(backoff_seconds) + 1):
+            req_headers = {"Authorization": f"Bearer {token}", **(headers or {})}
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.request(
+                    method,
+                    url,
+                    params=params,
+                    json=json_body,
+                    content=content,
+                    headers=req_headers,
+                )
+            if resp.status_code == 401 and not refreshed:
+                refreshed = True
+                token = get_google_access_token(self.cfg, force_refresh=True)
+                continue
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < len(backoff_seconds):
+                time.sleep(backoff_seconds[attempt])
+                continue
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Google API {method} {url} failed (HTTP {resp.status_code}): {resp.text[:400]}")
+            return resp
+        raise RuntimeError(f"Google API {method} {url} failed after retries.")
+
+    @staticmethod
+    def _escape_drive_q(value: str) -> str:
+        return value.replace("\\", "\\\\").replace("'", "\\'")
+
+    def _get_file_info(self, file_id: str) -> dict[str, Any]:
+        if self._use_api_backend():
+            resp = self._api_request(
+                "GET",
+                f"{DRIVE_API_BASE}/files/{quote(file_id, safe='')}",
+                params={"fields": "id,name,modifiedTime,mimeType,size,webViewLink"},
+            )
+            data = resp.json()
+            return data if isinstance(data, dict) else {}
+        return json.loads(self._run_cli(["gdrive", "readonly", "info", file_id, "--json"]))
+
+    def _download_file(self, file_id: str, out_path: Path, mime_type: str = "") -> None:
+        if self._use_api_backend():
+            if mime_type == "application/vnd.google-apps.document":
+                export_mime = (
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                    if out_path.suffix.lower() == ".docx"
+                    else "text/plain"
+                )
+                resp = self._api_request(
+                    "GET",
+                    f"{DRIVE_API_BASE}/files/{quote(file_id, safe='')}/export",
+                    params={"mimeType": export_mime},
+                    timeout=60.0,
+                )
+            else:
+                resp = self._api_request(
+                    "GET",
+                    f"{DRIVE_API_BASE}/files/{quote(file_id, safe='')}",
+                    params={"alt": "media"},
+                    timeout=60.0,
+                )
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(resp.content)
+            return
+        self._run_cli(["gdrive", "readonly", "download", file_id, "--out", str(out_path)])
+
     def resolve_file_id(self, env_var: str, exact_title: str) -> str | None:
         """Resolve Drive/Sheet ID by configured env var first, then exact-title lookup."""
         from_env = self.env.get(env_var, "").strip()
@@ -63,6 +167,17 @@ class GoogleDriveClient:
         if self.dry_run:
             return f"dryrun-{exact_title.lower().replace(' ', '-')}"
         try:
+            if self._use_api_backend():
+                q = f"name = '{self._escape_drive_q(exact_title)}' and trashed = false"
+                resp = self._api_request(
+                    "GET",
+                    f"{DRIVE_API_BASE}/files",
+                    params={"q": q, "fields": "files(id,name,mimeType)", "pageSize": 1},
+                )
+                files = resp.json().get("files", [])
+                if isinstance(files, list) and files:
+                    return str(files[0]["id"])
+                return None
             out = self._run_cli(["gdrive", "readonly", "search", "--name-exact", exact_title, "--json"])
             items = json.loads(out)
             if isinstance(items, list) and items:
@@ -90,15 +205,14 @@ class GoogleDriveClient:
         meta_path = cache_dir / f"{cache_filename}.meta.json"
 
         try:
-            info_raw = self._run_cli(["gdrive", "readonly", "info", file_id, "--json"])
-            info = json.loads(info_raw)
+            info = self._get_file_info(file_id)
             remote_mtime = str(info.get("modifiedTime", ""))
             if target_path.exists() and meta_path.exists():
                 cached_meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 if cached_meta.get("id") == file_id and cached_meta.get("modifiedTime") == remote_mtime:
                     return target_path
 
-            self._run_cli(["gdrive", "readonly", "download", file_id, "--out", str(target_path)])
+            self._download_file(file_id, target_path, mime_type=str(info.get("mimeType", "")))
             meta_path.write_text(
                 json.dumps({"id": file_id, "modifiedTime": remote_mtime, "name": info.get("name", exact_title)}),
                 encoding="utf-8",
@@ -133,11 +247,46 @@ class GoogleDriveClient:
 
     def _read_sheet_rows(self, sheet_id: str, cell_range: str) -> list[list[str]]:
         try:
+            if self._use_api_backend():
+                resp = self._api_request(
+                    "GET",
+                    f"{SHEETS_API_BASE}/{quote(sheet_id, safe='')}/values/{quote(cell_range, safe='')}",
+                    params={"valueRenderOption": "FORMATTED_VALUE"},
+                )
+                rows = resp.json().get("values", [])
+                return rows if isinstance(rows, list) else []
             out = self._run_cli(["gsheets", "readonly", "read", sheet_id, cell_range, "--json"])
             rows = json.loads(out)
             return rows if isinstance(rows, list) else []
         except (RuntimeError, json.JSONDecodeError):
             return []
+
+    def _list_sheets_meta(self, sheet_id: str) -> list[dict[str, Any]]:
+        if self._use_api_backend():
+            resp = self._api_request(
+                "GET",
+                f"{SHEETS_API_BASE}/{quote(sheet_id, safe='')}",
+                params={"fields": "sheets.properties(sheetId,title)"},
+            )
+            sheets = resp.json().get("sheets", [])
+            out: list[dict[str, Any]] = []
+            for s in sheets:
+                if isinstance(s, dict) and isinstance(s.get("properties"), dict):
+                    p = s["properties"]
+                    out.append({"id": p.get("sheetId"), "title": p.get("title", "")})
+            return out
+        sheets_meta = json.loads(self._run_cli(["gsheets", "readonly", "list-sheets", sheet_id, "--json"]))
+        return [s for s in sheets_meta if isinstance(s, dict)] if isinstance(sheets_meta, list) else []
+
+    def _add_sheet_tab(self, sheet_id: str, tab_name: str) -> None:
+        if self._use_api_backend():
+            self._api_request(
+                "POST",
+                f"{SHEETS_API_BASE}/{quote(sheet_id, safe='')}:batchUpdate",
+                json_body={"requests": [{"addSheet": {"properties": {"title": tab_name}}}]},
+            )
+            return
+        self._run_cli(["gsheets", "mutate", "add-sheet", sheet_id, "--title", tab_name])
 
     def fetch_existing_tracker_rows(self) -> list[dict[str, str]]:
         """Read-only lookup of Job Application Tracker - 2026 for duplicate checks."""
@@ -173,7 +322,7 @@ class GoogleDriveClient:
         if not reports_id:
             return []
         try:
-            sheets_meta = json.loads(self._run_cli(["gsheets", "readonly", "list-sheets", reports_id, "--json"]))
+            sheets_meta = self._list_sheets_meta(reports_id)
         except (RuntimeError, json.JSONDecodeError):
             return []
 
@@ -203,6 +352,26 @@ class GoogleDriveClient:
 
     def _ls_folder(self, folder_id: str) -> list[dict[str, Any]]:
         """List files/folders inside a Drive folder."""
+        if self._use_api_backend():
+            items: list[dict[str, Any]] = []
+            page_token = ""
+            q = f"'{self._escape_drive_q(folder_id)}' in parents and trashed = false"
+            while True:
+                params: dict[str, Any] = {
+                    "q": q,
+                    "fields": "nextPageToken,files(id,name,mimeType,size,modifiedTime,webViewLink)",
+                    "pageSize": 200,
+                }
+                if page_token:
+                    params["pageToken"] = page_token
+                data = self._api_request("GET", f"{DRIVE_API_BASE}/files", params=params).json()
+                for entry in data.get("files", []) or []:
+                    if isinstance(entry, dict):
+                        items.append(entry)
+                page_token = str(data.get("nextPageToken", "") or "")
+                if not page_token:
+                    break
+            return items
         out = self._run_cli(["gdrive", "readonly", "ls", folder_id, "--json"])
         items = json.loads(out)
         return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
@@ -318,7 +487,7 @@ class GoogleDriveClient:
             if not (lower.endswith(".docx") or lower == "recruiter_audit_notes.md"):
                 continue
             out_path = ensure_within_dir(dest_dir / safe_name, staging_root)
-            self._run_cli(["gdrive", "readonly", "download", str(item["id"]), "--out", str(out_path)])
+            self._download_file(str(item["id"]), out_path, mime_type=str(item.get("mimeType", "")))
             downloaded.append(safe_name)
             if lower.endswith(".docx"):
                 if "cover" in lower or "letter" in lower:
@@ -347,6 +516,20 @@ class GoogleDriveClient:
         for item in items:
             if item.get("name") == name and item.get("mimeType") == "application/vnd.google-apps.folder":
                 return str(item["id"])
+        if self._use_api_backend():
+            data = self._api_request(
+                "POST",
+                f"{DRIVE_API_BASE}/files",
+                params={"fields": "id,name,mimeType"},
+                json_body={
+                    "name": name,
+                    "parents": [parent_id],
+                    "mimeType": "application/vnd.google-apps.folder",
+                },
+            ).json()
+            if data.get("id"):
+                return str(data["id"])
+            raise RuntimeError(f"Google Drive API did not return ID for created folder '{name}'.")
         cmd = ["gdrive", "mutate", "mkdir", name, "--parent", parent_id, "--json"]
         created = self._run_cli(cmd)
         data = self._parse_cli_json(created, cmd)
@@ -430,13 +613,45 @@ class GoogleDriveClient:
     ) -> str:
         """Upload a file to Drive, reuse it when identical size already exists, or update in place."""
         existing = existing_by_name.get(local_path.name)
+        mime_type = mimetypes.guess_type(local_path.name)[0] or "application/octet-stream"
         if existing and existing.get("id"):
             file_id = str(existing["id"])
             if str(existing.get("size", "")) == str(local_path.stat().st_size):
                 return str(existing.get("webViewLink", f"https://drive.google.com/file/d/{file_id}/view"))
+            if self._use_api_backend():
+                res = self._api_request(
+                    "PATCH",
+                    f"{DRIVE_UPLOAD_BASE}/files/{quote(file_id, safe='')}",
+                    params={"uploadType": "media", "fields": "id,webViewLink"},
+                    content=local_path.read_bytes(),
+                    headers={"Content-Type": mime_type},
+                    timeout=60.0,
+                ).json()
+                return str(res.get("webViewLink", f"https://drive.google.com/file/d/{res.get('id', file_id)}/view"))
             cmd = ["gdrive", "mutate", "update", file_id, str(local_path), "--json"]
             res = self._parse_cli_json(self._run_cli(cmd), cmd)
             return str(res.get("webViewLink", f"https://drive.google.com/file/d/{res.get('id', file_id)}/view"))
+
+        if self._use_api_backend():
+            boundary = f"hermes_{uuid.uuid4().hex}"
+            meta_bytes = json.dumps({"name": local_path.name, "parents": [comp_id]}).encode("utf-8")
+            file_bytes = local_path.read_bytes()
+            body = (
+                f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode()
+                + meta_bytes
+                + f"\r\n--{boundary}\r\nContent-Type: {mime_type}\r\n\r\n".encode()
+                + file_bytes
+                + f"\r\n--{boundary}--\r\n".encode()
+            )
+            res = self._api_request(
+                "POST",
+                f"{DRIVE_UPLOAD_BASE}/files",
+                params={"uploadType": "multipart", "fields": "id,webViewLink"},
+                content=body,
+                headers={"Content-Type": f"multipart/related; boundary={boundary}"},
+                timeout=60.0,
+            ).json()
+            return str(res.get("webViewLink", f"https://drive.google.com/file/d/{res.get('id', '')}/view"))
 
         cmd = ["gdrive", "mutate", "upload", str(local_path), "--parent", comp_id, "--json"]
         res = self._parse_cli_json(self._run_cli(cmd), cmd)
@@ -474,8 +689,28 @@ class GoogleDriveClient:
         ]
 
     def _batch_sheet_ops(self, sheet_id: str, ops: list[dict[str, Any]]) -> None:
-        """Execute strict JSON batch write/append operations in one CLI invocation."""
+        """Execute strict JSON batch write/append operations via Sheets REST API or CLI."""
         if not ops:
+            return
+        if self._use_api_backend():
+            write_ops = [op for op in ops if op.get("op") == "write"]
+            append_ops = [op for op in ops if op.get("op") == "append"]
+            if write_ops:
+                self._api_request(
+                    "POST",
+                    f"{SHEETS_API_BASE}/{quote(sheet_id, safe='')}/values:batchUpdate",
+                    json_body={
+                        "valueInputOption": "USER_ENTERED",
+                        "data": [{"range": op["range"], "values": op["data"]} for op in write_ops],
+                    },
+                )
+            for op in append_ops:
+                self._api_request(
+                    "POST",
+                    f"{SHEETS_API_BASE}/{quote(sheet_id, safe='')}/values/{quote(str(op['range']), safe='')}:append",
+                    params={"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"},
+                    json_body={"values": op["data"]},
+                )
             return
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tmp:
             json.dump(ops, tmp)
@@ -662,10 +897,10 @@ class GoogleDriveClient:
         if not reports_id:
             raise RuntimeError("Could not resolve QA Leadership Job Reports - 2026 spreadsheet ID.")
 
-        sheets_meta = json.loads(self._run_cli(["gsheets", "readonly", "list-sheets", reports_id, "--json"]))
+        sheets_meta = self._list_sheets_meta(reports_id)
         titles = {s.get("title") for s in sheets_meta if isinstance(s, dict)}
         if tab_name not in titles:
-            self._run_cli(["gsheets", "mutate", "add-sheet", reports_id, "--title", tab_name])
+            self._add_sheet_tab(reports_id, tab_name)
             tmpl_headers = self._read_sheet_rows(reports_id, f"'{self.cfg.google_drive.reports_template_tab}'!A1:I1")
             if tmpl_headers:
                 self._batch_sheet_op(reports_id, "write", f"'{tab_name}'!A1:I1", tmpl_headers[0])
@@ -768,3 +1003,6 @@ class GoogleDriveClient:
             "daily_tab": daily_res["daily_tab"],
             "daily_action": daily_res["daily_action"],
         }
+
+
+_DEFAULT_RUN_CLI = GoogleDriveClient._run_cli

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import yaml
@@ -158,6 +159,7 @@ class GoogleDriveConfig(BaseModel):
     cleanup_local_after_sync: bool = False
     sync_reports_workbook: bool = True
     drive_cache_dir: str = "data/.drive_cache"
+    backend: Literal["auto", "cli", "api"] = "auto"
 
 
 class AppSection(BaseModel):
@@ -537,14 +539,42 @@ def delete_portal_config(
     return True
 
 
+def resolve_google_backend(cfg: AppConfig) -> Literal["cli", "api"]:
+    """Choose Google Drive/Sheets transport: 'cli' (Antigravity shims) or 'api' (direct OAuth REST)."""
+    configured = cfg.google_drive.backend
+    if configured == "cli":
+        return "cli"
+    if configured == "api":
+        return "api"
+    return "cli" if (shutil.which("gdrive") and shutil.which("gsheets")) else "api"
+
+
+def save_google_backend(
+    backend: str,
+    cfg: AppConfig,
+    config_path: Path | None = None,
+) -> AppConfig:
+    """Persist google_drive.backend ('auto' | 'cli' | 'api') to local config.yaml."""
+    clean = backend.strip().lower()
+    if clean not in ("auto", "cli", "api"):
+        raise ValueError("Google backend must be 'auto', 'cli', or 'api'.")
+    cfg.google_drive.backend = clean  # type: ignore[assignment]
+    target = config_path or DEFAULT_CONFIG_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    return cfg
+
+
 def redact_config_for_ui(cfg: AppConfig, env_path: Path | None = None) -> dict[str, Any]:
     """Return config representation safe for UI/API inspection (no secret values)."""
+    from src.google_oauth import get_google_oauth_status
     from src.vault import get_vault_status
 
     data = cfg.model_dump()
     data["provider_health"] = check_provider_health(cfg, env_path=env_path)
     data["portal_credentials_status"] = check_portal_credentials_status(cfg, env_path=env_path)
     data["vault_status"] = get_vault_status(cfg)
+    data["google_oauth_status"] = get_google_oauth_status(cfg)
     return data
 
 

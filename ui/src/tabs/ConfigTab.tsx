@@ -22,6 +22,10 @@ interface Props {
   onTestProviderKey: (provider: string) => Promise<any>;
   onUpsertPortal: (payload: Record<string, unknown>) => Promise<void>;
   onDeletePortal: (portal: string) => Promise<void>;
+  onSetGoogleBackend: (backend: "auto" | "cli" | "api") => Promise<void>;
+  onStartGoogleOAuth: (payload: { raw_json?: string; client_id?: string; client_secret?: string }) => Promise<any>;
+  onDisconnectGoogleOAuth: () => Promise<void>;
+  onRefreshConfig: () => Promise<void>;
   busy: boolean;
 }
 
@@ -40,6 +44,10 @@ export const ConfigTab: React.FC<Props> = ({
   onTestProviderKey,
   onUpsertPortal,
   onDeletePortal,
+  onSetGoogleBackend,
+  onStartGoogleOAuth,
+  onDisconnectGoogleOAuth,
+  onRefreshConfig,
   busy,
 }) => {
   const [threshold, setThreshold] = useState(7.0);
@@ -80,6 +88,13 @@ export const ConfigTab: React.FC<Props> = ({
   const [portalUrls, setPortalUrls] = useState("");
   const [portalRpm, setPortalRpm] = useState(12);
 
+  // Google Drive & Sheets standalone OAuth state (tokens stored encrypted in vault)
+  const [googleJsonText, setGoogleJsonText] = useState("");
+  const [googleClientId, setGoogleClientId] = useState("");
+  const [googleClientSecret, setGoogleClientSecret] = useState("");
+  const [googleFlowMsg, setGoogleFlowMsg] = useState("");
+  const [googleConnecting, setGoogleConnecting] = useState(false);
+
   useEffect(() => {
     if (config) {
       setThreshold(config.review_gate?.review_threshold ?? 7.0);
@@ -100,6 +115,17 @@ export const ConfigTab: React.FC<Props> = ({
 
   const portalNames = Object.keys(config.portals || {});
   const credStatusMap = config.portal_credentials_status || {};
+  const googleOAuth = config.google_oauth_status || {
+    configured_backend: config.google_drive?.backend || "auto",
+    resolved_backend: "cli",
+    cli_available: false,
+    vault_initialized: false,
+    vault_locked: false,
+    client_configured: false,
+    connected: false,
+    client_id_masked: "",
+    email: "",
+  };
   const vaultStatus = config.vault_status || {
     initialized: false,
     unlocked: false,
@@ -557,6 +583,205 @@ export const ConfigTab: React.FC<Props> = ({
             ))}
           </div>
         </form>
+      </div>
+
+      {/* Google Drive & Sheets Connection (CLI / Standalone OAuth API) */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 text-xs space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
+              <Globe className="h-4 w-4 text-emerald-400" /> Google Drive &amp; Sheets Connection
+            </h3>
+            <p className="mt-1 text-slate-400">
+              Uses Antigravity shims inside the agent when present, or direct Drive v3 / Sheets v4 OAuth Desktop
+              tokens stored AES-256-GCM encrypted in your vault when running outside the sandbox.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`rounded px-2 py-0.5 font-semibold ${
+                googleOAuth.connected
+                  ? "bg-emerald-950 text-emerald-300"
+                  : googleOAuth.cli_available
+                    ? "bg-sky-950 text-sky-300"
+                    : "bg-amber-950 text-amber-300"
+              }`}
+            >
+              {googleOAuth.connected
+                ? `OAUTH CONNECTED${googleOAuth.email ? ` (${googleOAuth.email})` : ""}`
+                : googleOAuth.cli_available
+                  ? "CLI SHIMS ACTIVE"
+                  : "OAUTH SETUP NEEDED"}
+            </span>
+            <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
+              active={googleOAuth.resolved_backend}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-slate-400">Backend Mode:</span>
+          {(["auto", "api", "cli"] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              disabled={busy}
+              onClick={() => onSetGoogleBackend(mode)}
+              className={`rounded-lg border px-3 py-1.5 font-mono text-[11px] font-semibold ${
+                googleOAuth.configured_backend === mode
+                  ? "border-emerald-500/60 bg-emerald-600/20 text-emerald-200"
+                  : "border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              {mode}
+            </button>
+          ))}
+          <span className="text-[11px] text-slate-500">
+            (auto = CLI if on PATH, else encrypted OAuth REST API)
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-slate-400">Paste Google OAuth Desktop JSON (or pick file)</span>
+              <label className="cursor-pointer rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] text-slate-200 hover:bg-slate-700">
+                Load JSON File
+                <input
+                  type="file"
+                  accept=".json,application/json"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (file) setGoogleJsonText(await file.text());
+                  }}
+                />
+              </label>
+            </div>
+            <textarea
+              rows={3}
+              value={googleJsonText}
+              onChange={(e) => setGoogleJsonText(e.target.value)}
+              placeholder='{"installed":{"client_id":"...apps.googleusercontent.com","client_secret":"..."}}'
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 p-2 font-mono text-[11px] text-white"
+            />
+          </div>
+          <div className="space-y-2">
+            <label className="block space-y-1">
+              <span className="text-slate-400">Or enter Client ID</span>
+              <input
+                type="text"
+                value={googleClientId}
+                onChange={(e) => setGoogleClientId(e.target.value)}
+                placeholder={googleOAuth.client_id_masked || "123456-abc.apps.googleusercontent.com"}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-slate-400">Client Secret</span>
+              <input
+                type="password"
+                value={googleClientSecret}
+                onChange={(e) => setGoogleClientSecret(e.target.value)}
+                placeholder="GOCSPX-..."
+                autoComplete="new-password"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
+              />
+            </label>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={
+              busy ||
+              googleConnecting ||
+              !vaultStatus.initialized ||
+              vaultStatus.locked ||
+              (!googleOAuth.client_configured &&
+                !googleJsonText.trim() &&
+                (!googleClientId.trim() || !googleClientSecret.trim()))
+            }
+            onClick={async () => {
+              setGoogleConnecting(true);
+              setGoogleFlowMsg("Opening Google consent window...");
+              try {
+                const res = await onStartGoogleOAuth({
+                  raw_json: googleJsonText.trim() || undefined,
+                  client_id: googleClientId.trim() || undefined,
+                  client_secret: googleClientSecret.trim() || undefined,
+                });
+                setGoogleJsonText("");
+                setGoogleClientSecret("");
+                if (res?.auth_url) {
+                  window.open(res.auth_url, "_blank", "noopener,noreferrer");
+                  setGoogleFlowMsg("Waiting for Google sign-in callback on 127.0.0.1...");
+                  let done = false;
+                  for (let i = 0; i < 60; i++) {
+                    await new Promise((r) => setTimeout(r, 2000));
+                    const st = await fetch("/api/google-oauth/status").then((r) => r.json());
+                    const gs = st?.google_oauth_status;
+                    if (gs && !gs.flow_pending) {
+                      done = true;
+                      if (gs.flow_error) {
+                        setGoogleFlowMsg(`OAuth error: ${gs.flow_error}`);
+                      } else if (gs.connected) {
+                        setGoogleFlowMsg(`Connected ${gs.email || "Google account"} (encrypted in vault).`);
+                      }
+                      await onRefreshConfig();
+                      break;
+                    }
+                  }
+                  if (!done) setGoogleFlowMsg("Timed out waiting for callback; retry or run CLI google-auth.");
+                }
+              } catch (err: any) {
+                setGoogleFlowMsg(err?.message || "Failed to start OAuth.");
+              } finally {
+                setGoogleConnecting(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+          >
+            {googleConnecting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <LogIn className="h-3.5 w-3.5" />}
+            {googleOAuth.connected ? "Reconnect Google Account" : "Connect Google Account"}
+          </button>
+          {googleOAuth.client_configured && (
+            <button
+              type="button"
+              disabled={busy || vaultStatus.locked}
+              onClick={onDisconnectGoogleOAuth}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-700/70 bg-rose-950/60 px-3 py-2 font-semibold text-rose-200 hover:bg-rose-900/70 disabled:opacity-50"
+            >
+              <Trash2 className="h-3.5 w-3.5" /> Disconnect
+            </button>
+          )}
+          {!vaultStatus.initialized && (
+            <span className="text-amber-300">Initialize the Credential Vault above first to encrypt tokens.</span>
+          )}
+          {vaultStatus.locked && (
+            <span className="text-rose-300">Unlock the Credential Vault above first.</span>
+          )}
+        </div>
+
+        {googleFlowMsg && (
+          <div className="rounded bg-slate-950 px-3 py-2 font-mono text-[11px] text-slate-200">
+            {googleFlowMsg}
+          </div>
+        )}
+
+        <details className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-[11px] text-slate-300">
+          <summary className="cursor-pointer font-semibold text-slate-200">
+            First-time setup: How to get Google Cloud OAuth Desktop JSON (5 mins, free)
+          </summary>
+          <ol className="mt-2 list-decimal space-y-1 pl-5 text-slate-400">
+            <li>Open Google Cloud Console → create a project (e.g. <code>agentic-job-ops</code>).</li>
+            <li>APIs &amp; Services → Library → enable <b>Google Drive API</b> and <b>Google Sheets API</b>.</li>
+            <li>Google Auth Platform / OAuth consent screen → choose <b>External</b> → add your Gmail under <b>Test users</b>.</li>
+            <li>Clients → <b>Create OAuth client ID</b> → Application type: <b>Desktop app</b> → download JSON.</li>
+            <li>Load or paste that JSON above and click <b>Connect Google Account</b> (or run <code>job-ops google-auth --client-secret-file ...</code>).</li>
+          </ol>
+        </details>
       </div>
 
       {/* Thresholds & Budget Editor */}

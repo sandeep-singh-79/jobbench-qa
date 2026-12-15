@@ -98,3 +98,13 @@ class PortalUpsertRequest(BaseModel):
     search_urls: list[str] = Field(default_factory=list)
     rate_limit_rpm: int = Field(default=12, ge=1, le=120)
     enabled: bool = True
+
+
+class GoogleBackendRequest(BaseModel):
+    backend: Literal["auto", "cli", "api"]
+
+
+class GoogleOAuthStartRequest(BaseModel):
+    raw_json: str = Field(default="", max_length=16000)
+    client_id: str = Field(default="", max_length=512)
+    client_secret: str = Field(default="", max_length=512)

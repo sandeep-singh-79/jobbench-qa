@@ -23,6 +23,7 @@ from src.config import (
     ensure_within_dir,
     redact_config_for_ui,
     resolve_path,
+    save_google_backend,
     save_portal_credentials,
     save_provider_api_key,
     test_provider_key,
@@ -33,6 +34,11 @@ from src.docx_engine import (
     lint_document,
     read_docx_text,
     resolve_master_cv_path,
+)
+from src.google_oauth import (
+    disconnect_google_oauth,
+    get_google_oauth_status,
+    start_google_oauth_loopback,
 )
 from src.llm_router import BudgetExceededError
 from src.permissions import PermissionDeniedError, get_permission_matrix
@@ -69,6 +75,8 @@ from src.web.schemas import (
     DecisionRequest,
     DiscoverRequest,
     GenerateRequest,
+    GoogleBackendRequest,
+    GoogleOAuthStartRequest,
     LogReportsRequest,
     PortalCredentialsRequest,
     PortalUpsertRequest,
@@ -715,6 +723,55 @@ def create_app(
             return test_provider_key(provider_name, ctx.cfg, env_path=env_path_override)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/google-oauth/status")
+    def api_google_oauth_status() -> dict[str, Any]:
+        ctx = get_ctx()
+        return {"google_oauth_status": get_google_oauth_status(ctx.cfg)}
+
+    @app.put("/api/google-oauth/backend")
+    def api_set_google_backend(req: GoogleBackendRequest) -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            updated = save_google_backend(req.backend, ctx.cfg, config_path=config_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "status": "saved",
+            "google_oauth_status": get_google_oauth_status(updated),
+            "config": redact_config_for_ui(updated, env_path=env_path_override),
+        }
+
+    @app.post("/api/google-oauth/start")
+    def api_google_oauth_start(req: GoogleOAuthStartRequest | None = None) -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            res = start_google_oauth_loopback(
+                ctx.cfg,
+                raw_json=req.raw_json if req else "",
+                client_id=req.client_id if req else "",
+                client_secret=req.client_secret if req else "",
+            )
+            return res
+        except VaultLockedError as exc:
+            raise HTTPException(status_code=423, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/google-oauth/disconnect")
+    def api_google_oauth_disconnect() -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            st = disconnect_google_oauth(ctx.cfg)
+        except VaultLockedError as exc:
+            raise HTTPException(status_code=423, detail=str(exc)) from exc
+        return {
+            "status": "disconnected",
+            "google_oauth_status": st,
+            "config": redact_config_for_ui(ctx.cfg, env_path=env_path_override),
+        }
 
     @app.get("/api/permissions")
     def api_permissions() -> dict[str, Any]:

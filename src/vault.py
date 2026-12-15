@@ -158,28 +158,67 @@ def _write_vault_envelope(vault_path: Path, env: dict[str, Any]) -> Path:
     return vault_path
 
 
-def _encrypt_payload(dek: bytes, portals: dict[str, dict[str, str]]) -> dict[str, str]:
+def _encrypt_vault_data(dek: bytes, data: dict[str, Any]) -> dict[str, str]:
     nonce = os.urandom(12)
-    plaintext = json.dumps({"portals": portals}, sort_keys=True).encode("utf-8")
+    clean_payload = {
+        "portals": data.get("portals", {}) if isinstance(data.get("portals"), dict) else {},
+        "oauth": data.get("oauth", {}) if isinstance(data.get("oauth"), dict) else {},
+    }
+    plaintext = json.dumps(clean_payload, sort_keys=True).encode("utf-8")
     ct = AESGCM(dek).encrypt(nonce, plaintext, b"vault-payload-v2")
     return {"nonce_b64": _b64e(nonce), "ciphertext_b64": _b64e(ct)}
 
 
-def _decrypt_payload(dek: bytes, payload: dict[str, Any]) -> dict[str, dict[str, str]]:
+def _decrypt_vault_data(dek: bytes, payload: dict[str, Any]) -> dict[str, Any]:
     nonce = _b64d(str(payload["nonce_b64"]))
     ct = _b64d(str(payload["ciphertext_b64"]))
     raw = AESGCM(dek).decrypt(nonce, ct, b"vault-payload-v2")
     data = json.loads(raw.decode("utf-8"))
-    portals = data.get("portals", {})
-    if not isinstance(portals, dict):
-        return {}
-    return {
-        str(k): {
-            "email": str(v.get("email", "") or ""),
-            "password": str(v.get("password", "") or ""),
+    raw_portals = data.get("portals", {})
+    portals = (
+        {
+            str(k): {
+                "email": str(v.get("email", "") or ""),
+                "password": str(v.get("password", "") or ""),
+            }
+            for k, v in raw_portals.items()
+            if isinstance(v, dict)
         }
-        for k, v in portals.items()
-        if isinstance(v, dict)
+        if isinstance(raw_portals, dict)
+        else {}
+    )
+    raw_oauth = data.get("oauth", {})
+    oauth = dict(raw_oauth) if isinstance(raw_oauth, dict) else {}
+    return {"portals": portals, "oauth": oauth}
+
+
+def _encrypt_payload(dek: bytes, portals: dict[str, dict[str, str]]) -> dict[str, str]:
+    return _encrypt_vault_data(dek, {"portals": portals, "oauth": {}})
+
+
+def _decrypt_payload(dek: bytes, payload: dict[str, Any]) -> dict[str, dict[str, str]]:
+    return _decrypt_vault_data(dek, payload)["portals"]
+
+
+def _mask_client_id(cid: str) -> str:
+    clean = (cid or "").strip()
+    if len(clean) <= 12:
+        return "***" if clean else ""
+    return f"{clean[:6]}...{clean[-6:]}"
+
+
+def _build_oauth_meta(oauth: dict[str, Any]) -> dict[str, Any]:
+    g = oauth.get("google") if isinstance(oauth.get("google"), dict) else {}
+    cid = str(g.get("client_id", "") or "").strip()
+    csec = str(g.get("client_secret", "") or "").strip()
+    rtok = str(g.get("refresh_token", "") or "").strip()
+    return {
+        "google": {
+            "client_configured": bool(cid and csec),
+            "connected": bool(cid and csec and rtok),
+            "client_id_masked": _mask_client_id(cid),
+            "email": str(g.get("email", "") or ""),
+        }
     }
 
 
@@ -230,10 +269,12 @@ def get_vault_status(cfg: AppConfig) -> dict[str, Any]:
             "plaintext_legacy_count": legacy_count,
             "vault_file": to_repo_relative(vault_path),
             "portal_count": 0,
+            "oauth_meta": _build_oauth_meta({}),
         }
     dek = _try_resolve_dek(vault_path, env)
     unlocked = dek is not None
     kr_slot = env.get("keyring_slot")
+    oauth_meta = env.get("oauth_meta") if isinstance(env.get("oauth_meta"), dict) else _build_oauth_meta({})
     return {
         "initialized": True,
         "unlocked": unlocked,
@@ -243,6 +284,7 @@ def get_vault_status(cfg: AppConfig) -> dict[str, Any]:
         "plaintext_legacy_count": legacy_count,
         "vault_file": to_repo_relative(vault_path),
         "portal_count": len(env.get("portal_index", []) or []),
+        "oauth_meta": oauth_meta,
     }
 
 
@@ -263,6 +305,7 @@ def setup_or_rotate_vault(
     existing_env = load_vault_envelope(vault_path)
 
     portals: dict[str, dict[str, str]] = {}
+    oauth: dict[str, Any] = {}
     if existing_env is not None:
         dek = _try_resolve_dek(vault_path, existing_env)
         if dek is None:
@@ -280,7 +323,9 @@ def setup_or_rotate_vault(
                 dek = _unwrap_dek(existing_env["passphrase_slot"], kek_old, b"passphrase-slot")
             except InvalidTag as exc:
                 raise ValueError("Current vault passphrase is incorrect.") from exc
-        portals = _decrypt_payload(dek, existing_env["payload"])
+        decrypted = _decrypt_vault_data(dek, existing_env["payload"])
+        portals = decrypted["portals"]
+        oauth = decrypted["oauth"]
         old_kr = existing_env.get("keyring_slot")
         if isinstance(old_kr, dict) and old_kr.get("account"):
             _keyring_delete_kek(str(old_kr["account"]))
@@ -317,7 +362,8 @@ def setup_or_rotate_vault(
         "passphrase_slot": passphrase_slot,
         "keyring_slot": keyring_slot,
         "portal_index": sorted(portals.keys()),
-        "payload": _encrypt_payload(dek, portals),
+        "oauth_meta": _build_oauth_meta(oauth),
+        "payload": _encrypt_vault_data(dek, {"portals": portals, "oauth": oauth}),
     }
     _write_vault_envelope(vault_path, new_env)
     _SESSION_DEKS[resolved] = dek
@@ -352,7 +398,9 @@ def unlock_vault(
     )
     try:
         dek = _unwrap_dek(env["passphrase_slot"], kek, b"passphrase-slot")
-        portals = _decrypt_payload(dek, env["payload"])
+        decrypted = _decrypt_vault_data(dek, env["payload"])
+        portals = decrypted["portals"]
+        oauth = decrypted["oauth"]
     except InvalidTag as exc:
         raise ValueError("Invalid vault passphrase.") from exc
 
@@ -379,7 +427,8 @@ def unlock_vault(
         for k, v in legacy.items():
             portals.setdefault(k, v)
         env["portal_index"] = sorted(portals.keys())
-        env["payload"] = _encrypt_payload(dek, portals)
+        env["oauth_meta"] = _build_oauth_meta(oauth)
+        env["payload"] = _encrypt_vault_data(dek, {"portals": portals, "oauth": oauth})
         _write_vault_envelope(vault_path, env)
         _scrub_legacy_yaml_passwords(cred_path)
 
@@ -422,10 +471,11 @@ def upsert_vault_portal(cfg: AppConfig, slug: str, email: str, password: str) ->
     dek = _try_resolve_dek(vault_path, env)
     if dek is None:
         raise VaultLockedError("Encrypted credential vault is locked. Unlock with Master Passphrase first.")
-    portals = _decrypt_payload(dek, env["payload"])
-    portals[slug] = {"email": email.strip(), "password": password}
-    env["portal_index"] = sorted(portals.keys())
-    env["payload"] = _encrypt_payload(dek, portals)
+    data = _decrypt_vault_data(dek, env["payload"])
+    data["portals"][slug] = {"email": email.strip(), "password": password}
+    env["portal_index"] = sorted(data["portals"].keys())
+    env["oauth_meta"] = _build_oauth_meta(data["oauth"])
+    env["payload"] = _encrypt_vault_data(dek, data)
     return _write_vault_envelope(vault_path, env)
 
 
@@ -438,11 +488,61 @@ def delete_vault_portal(cfg: AppConfig, slug: str) -> bool:
     dek = _try_resolve_dek(vault_path, env)
     if dek is None:
         raise VaultLockedError("Encrypted credential vault is locked. Unlock with Master Passphrase first.")
-    portals = _decrypt_payload(dek, env["payload"])
-    if slug not in portals:
+    data = _decrypt_vault_data(dek, env["payload"])
+    if slug not in data["portals"]:
         return False
-    del portals[slug]
-    env["portal_index"] = sorted(portals.keys())
-    env["payload"] = _encrypt_payload(dek, portals)
+    del data["portals"][slug]
+    env["portal_index"] = sorted(data["portals"].keys())
+    env["oauth_meta"] = _build_oauth_meta(data["oauth"])
+    env["payload"] = _encrypt_vault_data(dek, data)
+    _write_vault_envelope(vault_path, env)
+    return True
+
+
+def get_google_oauth_creds(cfg: AppConfig) -> dict[str, Any] | None:
+    """Return decrypted Google OAuth credentials dict from vault, or None if not configured."""
+    vault_path = _resolve_vault_path(cfg)
+    env = load_vault_envelope(vault_path)
+    if env is None:
+        return None
+    dek = _try_resolve_dek(vault_path, env)
+    if dek is None:
+        raise VaultLockedError("Encrypted credential vault is locked. Unlock with Master Passphrase first.")
+    oauth = _decrypt_vault_data(dek, env["payload"])["oauth"]
+    g = oauth.get("google")
+    return dict(g) if isinstance(g, dict) and g else None
+
+
+def save_google_oauth_creds(cfg: AppConfig, google_creds: dict[str, Any]) -> Path:
+    """Persist Google OAuth client/token payload inside an unlocked encrypted vault."""
+    vault_path = _resolve_vault_path(cfg)
+    env = load_vault_envelope(vault_path)
+    if env is None:
+        raise FileNotFoundError("Encrypted vault is not initialized. Set a Master Passphrase first.")
+    dek = _try_resolve_dek(vault_path, env)
+    if dek is None:
+        raise VaultLockedError("Encrypted credential vault is locked. Unlock with Master Passphrase first.")
+    data = _decrypt_vault_data(dek, env["payload"])
+    data["oauth"]["google"] = dict(google_creds)
+    env["oauth_meta"] = _build_oauth_meta(data["oauth"])
+    env["payload"] = _encrypt_vault_data(dek, data)
+    return _write_vault_envelope(vault_path, env)
+
+
+def clear_google_oauth_creds(cfg: AppConfig) -> bool:
+    """Remove stored Google OAuth credentials from the encrypted vault."""
+    vault_path = _resolve_vault_path(cfg)
+    env = load_vault_envelope(vault_path)
+    if env is None:
+        return False
+    dek = _try_resolve_dek(vault_path, env)
+    if dek is None:
+        raise VaultLockedError("Encrypted credential vault is locked. Unlock with Master Passphrase first.")
+    data = _decrypt_vault_data(dek, env["payload"])
+    if "google" not in data["oauth"]:
+        return False
+    del data["oauth"]["google"]
+    env["oauth_meta"] = _build_oauth_meta(data["oauth"])
+    env["payload"] = _encrypt_vault_data(dek, data)
     _write_vault_envelope(vault_path, env)
     return True

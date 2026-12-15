@@ -122,6 +122,15 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
 
 ### Tab 5 — `Config & Permissions`
 - **Encrypted Portal Credentials Vault:** Set/rotate Master Passphrase, unlock after migrating users, lock session or clear OS Keychain cache, and add / **Test Sign-In** / clear encrypted local portal logins (`config/credentials.local.enc`, `chmod 600`).
+- **Google Drive & Sheets Connection (Standalone OAuth Desktop + `auto` backend):** Runs via Antigravity shims when on `PATH`, or seamlessly falls back (`backend: auto` or `api`) to direct Google Drive v3 + Sheets v4 REST APIs outside the sandbox using a PKCE loopback OAuth Desktop token stored AES-256-GCM encrypted inside `config/credentials.local.enc`:
+  1. In [Google Cloud Console](https://console.cloud.google.com/), create a project (e.g. `agentic-job-ops`).
+  2. Enable **Google Drive API** and **Google Sheets API**.
+  3. Under **OAuth consent screen**, pick **External** (Testing mode) and add your Gmail address under **Test users**.
+  4. Under **Credentials / Clients**, click **Create OAuth client ID** -> **Desktop app** -> download `client_secret_*.json`.
+  5. Load/paste the JSON in Tab 5 (**Connect Google Account**) or run:
+     ```bash
+     .venv/bin/python -m src.cli google-auth --client-secret-file ~/Downloads/client_secret.json --backend api
+     ```
 - **AI Model Provider API Keys Vault:** Set, **Verify** (`/models` read-only check), or clear API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `NINE_ROUTER_API_KEY`) directly in gitignored `.env` (`chmod 600`), never returned in HTTP responses.
 - **Add / Configure Scrape Portals:** Add, tune, or delete job portals (`config/config.yaml`).
 - **Review Gate, Budget & Token Management:** Adjust `review_threshold`, `max_review_loops`, `dry_run`, and budget guardrails (`daily_usd_cap`, `monthly_usd_cap`, `max_tokens_per_job`, `soft_downgrade_pct`, `hard_stop_at_cap`), plus inspect **Tier & Per-Stage Model Routing** (`discover` on Flash, `generate`/`review` on Sonnet, `escalate` on Opus).

@@ -597,6 +597,18 @@ export default function App() {
                 await api.deletePortal(portal);
               }, `Removed portal '${portal}' from config.yaml.`)
             }
+            onSetGoogleBackend={(backend) =>
+              runAction(async () => {
+                await api.setGoogleBackend(backend);
+              }, `Google Drive/Sheets backend set to '${backend}'.`)
+            }
+            onStartGoogleOAuth={(payload) => api.startGoogleOAuth(payload)}
+            onDisconnectGoogleOAuth={() =>
+              runAction(async () => {
+                await api.disconnectGoogleOAuth();
+              }, "Disconnected Google OAuth credentials from vault.")
+            }
+            onRefreshConfig={loadAll}
           />
         )}
       </main>

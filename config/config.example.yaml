@@ -324,3 +324,4 @@ google_drive:
   cleanup_local_after_sync: false        # Set true to delete local staging/ after upload
   sync_reports_workbook: true            # Mirror Tracker Sync + Daily Tab in QA Leadership Job Reports
   drive_cache_dir: "data/.drive_cache"
+  backend: "auto"                        # 'auto' (CLI in Antigravity, OAuth REST outside), 'cli', or 'api'

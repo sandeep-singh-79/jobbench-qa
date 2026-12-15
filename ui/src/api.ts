@@ -164,5 +164,11 @@ export const api = {
     req<any>("/api/portals", { method: "POST", body: JSON.stringify(payload) }),
   deletePortal: (portal: string) =>
     req<any>(`/api/portals/${encodeURIComponent(portal)}`, { method: "DELETE" }),
+  getGoogleOAuthStatus: () => req<{ google_oauth_status: any }>("/api/google-oauth/status"),
+  setGoogleBackend: (backend: "auto" | "cli" | "api") =>
+    req<any>("/api/google-oauth/backend", { method: "PUT", body: JSON.stringify({ backend }) }),
+  startGoogleOAuth: (payload: { raw_json?: string; client_id?: string; client_secret?: string }) =>
+    req<any>("/api/google-oauth/start", { method: "POST", body: JSON.stringify(payload) }),
+  disconnectGoogleOAuth: () => req<any>("/api/google-oauth/disconnect", { method: "POST" }),
   getPermissions: () => req<{ matrix: any[] }>("/api/permissions"),
 };
