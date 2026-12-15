@@ -59,6 +59,7 @@ export const DiscoveryTab: React.FC<Props> = ({
   const [url, setUrl] = useState("");
   const [jdText, setJdText] = useState("");
   const [expandedJobs, setExpandedJobs] = useState<Record<number, boolean>>({});
+  const [bucketTab, setBucketTab] = useState<"open" | "applied" | "discarded">("open");
   const [statusFilter, setStatusFilter] = useState("");
   const [portalFilter, setPortalFilter] = useState("");
   const [companyFilter, setCompanyFilter] = useState("");
@@ -66,11 +67,30 @@ export const DiscoveryTab: React.FC<Props> = ({
   const [expiryFilter, setExpiryFilter] = useState("");
   const [minFitFilter, setMinFitFilter] = useState("");
   const [discoveredWindowFilter, setDiscoveredWindowFilter] = useState("");
-  const [actionableOnly, setActionableOnly] = useState(false);
   const [directUrlOnly, setDirectUrlOnly] = useState(false);
   const [atsOnly, setAtsOnly] = useState(false);
   const [sortBy, setSortBy] = useState<"priority" | "latest_discovered" | "earliest_expiry" | "highest_fit">("priority");
   const [searchQuery, setSearchQuery] = useState("");
+
+  const bucketCounts = useMemo(() => {
+    let open = 0;
+    let applied = 0;
+    let discarded = 0;
+    for (const j of jobs) {
+      if (j.status === "applied") applied += 1;
+      else if (j.status === "discarded") discarded += 1;
+      else open += 1;
+    }
+    return { open, applied, discarded };
+  }, [jobs]);
+
+  const bucketJobs = useMemo(() => {
+    return jobs.filter((j) => {
+      if (bucketTab === "applied") return j.status === "applied";
+      if (bucketTab === "discarded") return j.status === "discarded";
+      return j.status !== "applied" && j.status !== "discarded";
+    });
+  }, [jobs, bucketTab]);
 
   const toggleExpanded = (id: number) =>
     setExpandedJobs((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -105,15 +125,14 @@ export const DiscoveryTab: React.FC<Props> = ({
     const todayStr = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
     const todayMs = new Date(`${todayStr}T00:00:00Z`).getTime();
 
-    const list = jobs.filter((j) => {
-      if (statusFilter) {
+    const list = bucketJobs.filter((j) => {
+      if (bucketTab === "open" && statusFilter) {
         if (statusFilter === "ready_to_apply") {
           if (!["ready_to_sync", "synced", "prefilled_awaiting_submit"].includes(j.status)) return false;
         } else if (j.status !== statusFilter) {
           return false;
         }
       }
-      if (actionableOnly && (j.status === "applied" || j.status === "discarded")) return false;
       if (directUrlOnly && !isSafeHttpUrl(j.url)) return false;
       if (atsOnly && !j.ats_collision_flag) return false;
       if (portalFilter && (j.channel_category || j.portal || "Other / Manual") !== portalFilter) return false;
@@ -178,7 +197,8 @@ export const DiscoveryTab: React.FC<Props> = ({
       return priorityCompare(a, b);
     });
   }, [
-    jobs,
+    bucketJobs,
+    bucketTab,
     statusFilter,
     portalFilter,
     companyFilter,
@@ -186,7 +206,6 @@ export const DiscoveryTab: React.FC<Props> = ({
     expiryFilter,
     minFitFilter,
     discoveredWindowFilter,
-    actionableOnly,
     directUrlOnly,
     atsOnly,
     sortBy,
@@ -194,14 +213,13 @@ export const DiscoveryTab: React.FC<Props> = ({
   ]);
 
   const hasAnyFilter = Boolean(
-    statusFilter ||
+    (bucketTab === "open" && statusFilter) ||
       portalFilter ||
       companyFilter ||
       locationFilter ||
       expiryFilter ||
       minFitFilter ||
       discoveredWindowFilter ||
-      actionableOnly ||
       directUrlOnly ||
       atsOnly ||
       searchQuery
@@ -215,7 +233,6 @@ export const DiscoveryTab: React.FC<Props> = ({
     setExpiryFilter("");
     setMinFitFilter("");
     setDiscoveredWindowFilter("");
-    setActionableOnly(false);
     setDirectUrlOnly(false);
     setAtsOnly(false);
     setSearchQuery("");
@@ -440,13 +457,50 @@ export const DiscoveryTab: React.FC<Props> = ({
 
       {/* Fitment Scorecards + Filter Bar */}
       <div className="space-y-3">
+        <div className="flex flex-wrap items-center gap-2 border-b border-slate-800 pb-2">
+          {(
+            [
+              { id: "open", label: "Open / Rest", count: bucketCounts.open },
+              { id: "applied", label: "Applied", count: bucketCounts.applied },
+              { id: "discarded", label: "Discarded", count: bucketCounts.discarded },
+            ] as const
+          ).map((sub) => {
+            const active = bucketTab === sub.id;
+            return (
+              <button
+                key={sub.id}
+                type="button"
+                onClick={() => {
+                  setBucketTab(sub.id);
+                  if (sub.id !== "open") setStatusFilter("");
+                }}
+                className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                  active
+                    ? "border-indigo-500/60 bg-indigo-600/20 text-indigo-200"
+                    : "border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+                }`}
+              >
+                <span>{sub.label}</span>
+                <span
+                  className={`rounded-full px-1.5 py-0.5 text-[10px] ${
+                    active ? "bg-indigo-500/30 text-indigo-100" : "bg-slate-800 text-slate-300"
+                  }`}
+                >
+                  {sub.count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
         <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 text-xs space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="font-semibold text-white">
               Discovered Jobs &amp; Fitment Review{" "}
               <span className="ml-1 font-normal text-slate-400">
-                (Showing {filteredJobs.length} of {jobs.length} — sorted by Expiring Soon → Latest Discovery; click
-                any job title to inspect JD &amp; portal link)
+                (Showing {filteredJobs.length} of {bucketJobs.length} in{" "}
+                {bucketTab === "open" ? "Open / Rest" : bucketTab === "applied" ? "Applied" : "Discarded"} — {jobs.length} total;
+                click any job title to inspect JD &amp; portal link)
               </span>
             </div>
             {hasAnyFilter && (
@@ -512,7 +566,7 @@ export const DiscoveryTab: React.FC<Props> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
+          <div className={`grid grid-cols-1 gap-2 sm:grid-cols-2 ${bucketTab === "open" ? "lg:grid-cols-5" : "lg:grid-cols-4"}`}>
             <select
               value={expiryFilter}
               onChange={(e) => setExpiryFilter(e.target.value)}
@@ -526,19 +580,20 @@ export const DiscoveryTab: React.FC<Props> = ({
               <option value="has_deadline">Has Explicit Closing Date</option>
               <option value="expired">Already Expired</option>
             </select>
-            <select
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
-            >
-              <option value="">All Statuses</option>
-              <option value="discovered">Pending Approval (discovered)</option>
-              <option value="approved">Approved</option>
-              <option value="ready_to_apply">Ready to Apply (ready/synced/prefill)</option>
-              <option value="applied">Applied</option>
-              <option value="hold">Hold / Decision Pending</option>
-              <option value="discarded">Discarded</option>
-            </select>
+            {bucketTab === "open" && (
+              <select
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+              >
+                <option value="">All Open Statuses</option>
+                <option value="discovered">Pending Approval (discovered)</option>
+                <option value="approved">Approved</option>
+                <option value="review_failed">Needs Revision (review_failed)</option>
+                <option value="ready_to_apply">Ready to Apply (ready/synced/prefill)</option>
+                <option value="hold">Hold / Decision Pending</option>
+              </select>
+            )}
             <select
               value={minFitFilter}
               onChange={(e) => setMinFitFilter(e.target.value)}
@@ -576,14 +631,6 @@ export const DiscoveryTab: React.FC<Props> = ({
             <label className="inline-flex items-center gap-1.5 cursor-pointer">
               <input
                 type="checkbox"
-                checked={actionableOnly}
-                onChange={(e) => setActionableOnly(e.target.checked)}
-              />
-              <span>Open / Actionable Only (hide Applied &amp; Discarded)</span>
-            </label>
-            <label className="inline-flex items-center gap-1.5 cursor-pointer">
-              <input
-                type="checkbox"
                 checked={directUrlOnly}
                 onChange={(e) => setDirectUrlOnly(e.target.checked)}
               />
@@ -599,6 +646,16 @@ export const DiscoveryTab: React.FC<Props> = ({
             </label>
           </div>
         </div>
+
+        {filteredJobs.length === 0 && (
+          <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-6 text-center text-xs text-slate-400">
+            No jobs match the current filters in{" "}
+            <span className="font-semibold text-slate-200">
+              {bucketTab === "open" ? "Open / Rest" : bucketTab === "applied" ? "Applied" : "Discarded"}
+            </span>
+            .
+          </div>
+        )}
 
         {filteredJobs.map((job) => {
           const isOpen = Boolean(expandedJobs[job.id]);
@@ -775,30 +832,36 @@ export const DiscoveryTab: React.FC<Props> = ({
                 >
                   <FileText className="h-3.5 w-3.5" /> {isOpen ? "Hide Details" : "View Details / JD"}
                 </button>
-                <button
-                  onClick={async () => {
-                    await onDecision(job.id, "approve");
-                    onSelectJob(job.id, 2);
-                  }}
-                  disabled={busy}
-                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
-                >
-                  <Check className="h-3.5 w-3.5" /> Approve for Prep
-                </button>
-                <button
-                  onClick={() => onDecision(job.id, "hold")}
-                  disabled={busy}
-                  className="inline-flex items-center gap-1 rounded-lg bg-amber-700/80 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-600"
-                >
-                  <Pause className="h-3.5 w-3.5" /> Hold
-                </button>
-                <button
-                  onClick={() => onDecision(job.id, "discard")}
-                  disabled={busy}
-                  className="inline-flex items-center gap-1 rounded-lg bg-rose-800/80 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-700"
-                >
-                  <Trash2 className="h-3.5 w-3.5" /> Discard
-                </button>
+                {job.status !== "applied" && (
+                  <>
+                    <button
+                      onClick={async () => {
+                        await onDecision(job.id, "approve");
+                        onSelectJob(job.id, 2);
+                      }}
+                      disabled={busy}
+                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
+                    >
+                      <Check className="h-3.5 w-3.5" /> Approve for Prep
+                    </button>
+                    <button
+                      onClick={() => onDecision(job.id, "hold")}
+                      disabled={busy}
+                      className="inline-flex items-center gap-1 rounded-lg bg-amber-700/80 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-600"
+                    >
+                      <Pause className="h-3.5 w-3.5" /> Hold
+                    </button>
+                    {job.status !== "discarded" && (
+                      <button
+                        onClick={() => onDecision(job.id, "discard")}
+                        disabled={busy}
+                        className="inline-flex items-center gap-1 rounded-lg bg-rose-800/80 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-700"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" /> Discard
+                      </button>
+                    )}
+                  </>
+                )}
               </div>
             </div>
           );
