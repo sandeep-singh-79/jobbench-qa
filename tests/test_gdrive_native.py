@@ -470,3 +470,45 @@ def test_sheet_row_matching_ignores_parentheticals_and_guards_reqs(tmp_path: Pat
         "job_applications/2026-12-14/NatWest_Group/",
     )
     assert res_other_req["tracker_sync_action"].startswith("appended:")
+
+
+def test_run_generate_uploads_to_drive_when_drive_native_enabled(tmp_path: Path, monkeypatch) -> None:
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.app.dry_run = True
+    cfg.storage.staging_dir = str(tmp_path / "staging")
+    cfg.google_drive.drive_native = True
+
+    db = StateDB(tmp_path / "gen_drive.db")
+    router = LLMRouter(cfg, db=db, dry_run=True)
+    drive = GoogleDriveClient(cfg, dry_run=True)
+
+    jid, _ = db.upsert_job(
+        {
+            "company": "DriveGenCorp",
+            "title": "Test Architect",
+            "portal": "direct_ats",
+            "work_mode": "Remote",
+            "status": "approved",
+            "jd_text": "Playwright CI/CD OpenTelemetry.",
+        }
+    )
+    res = run_generate(job_id=jid, cfg=cfg, db=db, router=router, drive=drive)
+    assert res["uploads"]["synced"] is True
+    assert "DriveGenCorp" in res["uploads"]["folder_url"]
+    job = db.get_job(jid)
+    assert job is not None
+    assert job["status"] == "drafted"
+    assert job["tracker_synced"] is False
+    assert "DriveGenCorp" in job["drive_folder_url"]
+    assert job["drive_cv_url"].startswith("https://")
+    assert job["drive_cl_url"].startswith("https://")
+
+    # Transient Drive outage preserves local staging artifacts and reports deferred upload
+    def boom(*args, **kwargs):
+        raise RuntimeError("temporary drive error")
+
+    monkeypatch.setattr(drive, "upload_application_artifacts", boom)
+    res_deferred = run_generate(job_id=jid, cfg=cfg, db=db, router=router, drive=drive, force=True)
+    assert Path(res_deferred["cv_path"]).exists()
+    assert res_deferred["uploads"]["synced"] is False
+    assert "temporary drive error" in res_deferred["uploads"]["error"]

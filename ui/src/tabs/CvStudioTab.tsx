@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { FileCheck2, FileText, RefreshCw } from "lucide-react";
+import { ExternalLink, FileCheck2, FileText, RefreshCw } from "lucide-react";
 import { JobRecord } from "../api";
 import { JobAutocomplete } from "../components/JobAutocomplete";
 
@@ -55,9 +55,30 @@ export const CvStudioTab: React.FC<Props> = ({
           disabled={busy || !selectedJobId}
           className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
         >
-          <RefreshCw className="h-3.5 w-3.5" /> Generate / Regenerate in staging/
+          <RefreshCw className="h-3.5 w-3.5" /> Generate / Regenerate (Staging + Drive)
         </button>
       </div>
+
+      {currentJob?.drive_folder_url && (
+        <div className="rounded-xl border border-sky-800/50 bg-sky-950/30 p-3 text-xs text-sky-200 flex flex-wrap items-center gap-4">
+          <span>
+            Drive Folder:{" "}
+            <a href={currentJob.drive_folder_url} target="_blank" rel="noreferrer" className="underline font-medium">
+              job_applications folder <ExternalLink className="inline h-3 w-3" />
+            </a>
+          </span>
+          {currentJob.drive_cv_url && (
+            <a href={currentJob.drive_cv_url} target="_blank" rel="noreferrer" className="underline">
+              CV on Drive <ExternalLink className="inline h-3 w-3" />
+            </a>
+          )}
+          {currentJob.drive_cl_url && (
+            <a href={currentJob.drive_cl_url} target="_blank" rel="noreferrer" className="underline">
+              Cover Letter on Drive <ExternalLink className="inline h-3 w-3" />
+            </a>
+          )}
+        </div>
+      )}
 
       {lint && (
         <div

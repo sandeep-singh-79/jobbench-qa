@@ -435,7 +435,14 @@ export default function App() {
             onGenerate={(id, arch) =>
               runAction(
                 async () => {
-                  await api.generate(id, arch);
+                  const res = await api.generate(id, arch);
+                  if (res?.uploads?.synced) {
+                    return `Generated .docx for job #${id} in staging/ and saved to Google Drive.`;
+                  }
+                  if (res?.uploads?.error) {
+                    return `Generated .docx for job #${id} in staging/ (Drive upload deferred: ${res.uploads.error}).`;
+                  }
+                  return `Generated staged .docx artifacts for job #${id}.`;
                 },
                 `Generated staged .docx artifacts for job #${id}.`,
                 "generate"

@@ -882,6 +882,83 @@ def run_daily_scan(
     }
 
 
+def _upload_generated_to_drive(
+    *,
+    job_id: int,
+    cfg: AppConfig,
+    db: StateDB,
+    drive: GoogleDriveClient | None,
+    gen_res: dict[str, Any],
+    step_label: str = "generate",
+) -> dict[str, Any] | None:
+    """Persist staged Phase B1/Loop-2 .docx files to Google Drive when drive_native is enabled."""
+    if drive is None or not cfg.google_drive.drive_native:
+        return None
+    staging_root = resolve_path(cfg.storage.staging_dir)
+    cv_path = ensure_within_dir(resolve_path(str(gen_res["cv_path"])), staging_root)
+    cl_path = ensure_within_dir(resolve_path(str(gen_res["cover_letter_path"])), staging_root)
+    audit_path = None
+    job_latest = db.get_job(job_id) or {}
+    if job_latest.get("audit_notes_path"):
+        candidate_audit = ensure_within_dir(resolve_path(str(job_latest["audit_notes_path"])), staging_root)
+        if candidate_audit.exists():
+            audit_path = candidate_audit
+    company_slug = (
+        cv_path.parent.name
+        if cv_path.parent.parent.parent == staging_root
+        else sanitize_slug(str(job_latest.get("company", "Unknown")))
+    )
+    date_folder = cv_path.parent.parent.name if cv_path.parent.parent else today_date_str()
+    try:
+        uploads = drive.upload_application_artifacts(
+            company_folder_name=company_slug,
+            cv_path=cv_path,
+            cover_letter_path=cl_path,
+            audit_notes_path=audit_path,
+            date_str=date_folder,
+        )
+        db.update_job_fields(
+            job_id,
+            drive_folder_url=uploads["folder_url"],
+            drive_cv_url=uploads["cv_url"],
+            drive_cl_url=uploads["cover_letter_url"],
+        )
+        db.log_step_run(
+            f"{step_label}_drive_upload",
+            "ok",
+            f"Uploaded {cv_path.name} + {cl_path.name} to {uploads['folder_url']}",
+            job_id=job_id,
+        )
+        get_subtask_logger(cfg.storage.log_file).log(
+            "drive_sync",
+            step=step_label,
+            status="ok",
+            job_id=job_id,
+            details={
+                "artifact_upload_only": True,
+                "folder_url": uploads["folder_url"],
+                "cv_url": uploads["cv_url"],
+                "cl_url": uploads["cover_letter_url"],
+            },
+        )
+        return {"synced": True, **uploads}
+    except (RuntimeError, OSError, ValueError) as exc:
+        db.log_step_run(
+            f"{step_label}_drive_upload",
+            "error",
+            f"Saved in staging/, Drive upload deferred: {exc}",
+            job_id=job_id,
+        )
+        get_subtask_logger(cfg.storage.log_file).log(
+            "drive_sync",
+            step=step_label,
+            status="error",
+            job_id=job_id,
+            details={"artifact_upload_only": True, "error": str(exc)},
+        )
+        return {"synced": False, "error": str(exc)}
+
+
 def run_generate(
     job_id: int,
     cfg: AppConfig,
@@ -892,7 +969,7 @@ def run_generate(
     force: bool = False,
     drive: GoogleDriveClient | None = None,
 ) -> dict[str, Any]:
-    """Phase B1: Generate tailored CV & Cover Letter .docx strictly inside staging/."""
+    """Phase B1: Generate tailored CV & Cover Letter .docx in staging/ and upload to Drive."""
     job = db.get_job(job_id)
     if not job:
         raise ValueError(f"Job {job_id} not found")
@@ -906,7 +983,7 @@ def run_generate(
         else resolve_master_cv_path(cfg)
     )
     staging_root = resolve_path(cfg.storage.staging_dir)
-    return generate_staged_documents(
+    result = generate_staged_documents(
         job=job,
         master_cv_path=master_cv,
         staging_root=staging_root,
@@ -916,6 +993,17 @@ def run_generate(
         audit_notes=audit_notes,
         forbidden_terms=forbidden_terms,
     )
+    uploads = _upload_generated_to_drive(
+        job_id=job_id,
+        cfg=cfg,
+        db=db,
+        drive=drive,
+        gen_res=result,
+        step_label="generate",
+    )
+    if uploads is not None:
+        result["uploads"] = uploads
+    return result
 
 
 def run_fetch_drive_docs(
@@ -1115,7 +1203,7 @@ def run_review(
                 if (drive is not None and cfg.google_drive.drive_native)
                 else resolve_master_cv_path(cfg)
             )
-            generate_staged_documents(
+            rev_gen = generate_staged_documents(
                 job=job,
                 master_cv_path=master_cv,
                 staging_root=staging_root,
@@ -1123,6 +1211,14 @@ def run_review(
                 router=router,
                 db=db,
                 audit_notes=audit_md,
+            )
+            _upload_generated_to_drive(
+                job_id=job_id,
+                cfg=cfg,
+                db=db,
+                drive=drive,
+                gen_res=rev_gen,
+                step_label="review_loop2",
             )
 
     final = loops_executed[-1]

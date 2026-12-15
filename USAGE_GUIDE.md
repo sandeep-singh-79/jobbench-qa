@@ -75,13 +75,14 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
 ### Tab 2 — `Phase B1: CV & Cover Letter Studio`
 1. Use the searchable job autocomplete selector (by `#ID`, company, title, or status) and verify or override its **Role Archetype** (`Test Architect / QA Modernization`, `QA Delivery Lead / Manager`, `AI & Quality Intelligence Architect`, `Senior / Principal SDET`, `Mobile/API QA Lead`).
 2. When `google_drive.drive_native: true` is set, the system checks `modifiedTime` on Google Drive and fetches your latest `Master CV` automatically into `data/.drive_cache/` without manual downloads.
-3. Click **Generate / Regenerate in staging/** (or run CLI):
+3. Click **Generate / Regenerate (Staging + Drive)** (or run CLI):
    ```bash
    .venv/bin/python -m src.cli generate --job-id 1
    ```
+   When `google_drive.drive_native: true` is active, this writes the tailored CV and Cover Letter `.docx` files into `staging/<YYYY-MM-DD>/<Company_Name>/` **and** uploads them directly to `job_applications/<YYYY-MM-DD>/<Company_Name>/` on Google Drive (saving their Drive links right away while leaving Google Sheets updates for Phase B2/C).
 4. Inspect:
    - **Zero-Fabrication & Anti-Contamination Linter:** Confirms zero banned AI clichés (`results-driven`, `dynamic`, `passionate about`, `tapestry`, `testament to`, `synergy`, `delve`) and zero leftover company/req artifacts.
-   - **Staged Preview:** View the generated CV and Cover Letter text stored inside `staging/<YYYY-MM-DD>/<Company_Name>/`.
+   - **Staged Preview & Drive Links:** View the generated CV and Cover Letter text stored inside `staging/<YYYY-MM-DD>/<Company_Name>/` along with direct Google Drive folder/file links.
 
 ---
 
