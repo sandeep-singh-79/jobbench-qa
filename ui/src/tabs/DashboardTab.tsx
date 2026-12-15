@@ -21,6 +21,11 @@ interface Props {
   onRunFullSample: () => void;
   busy: boolean;
   onNavigateTab: (tab: number, jobId?: number) => void;
+  onOpenDiscoveryPreset?: (preset: {
+    bucket?: "open" | "applied" | "discarded";
+    appliedDateFilter?: string;
+    sortBy?: "priority" | "latest_discovered" | "earliest_expiry" | "highest_fit" | "latest_applied" | "oldest_applied";
+  }) => void;
 }
 
 export const DashboardTab: React.FC<Props> = ({
@@ -31,6 +36,7 @@ export const DashboardTab: React.FC<Props> = ({
   onRunFullSample,
   busy,
   onNavigateTab,
+  onOpenDiscoveryPreset,
 }) => {
   const today = dashboard?.today || {};
   const funnel = dashboard?.funnel || {};
@@ -338,10 +344,14 @@ export const DashboardTab: React.FC<Props> = ({
             <h3 className="text-sm font-semibold text-white">Applications Submitted by Date</h3>
             <button
               type="button"
-              onClick={() => onNavigateTab(1)}
+              onClick={() =>
+                onOpenDiscoveryPreset
+                  ? onOpenDiscoveryPreset({ bucket: "applied", appliedDateFilter: "", sortBy: "latest_applied" })
+                  : onNavigateTab(1)
+              }
               className="text-xs text-indigo-400 hover:underline"
             >
-              View in Discovery →
+              Open Applied Tab →
             </button>
           </div>
           {(today.applied_by_date || []).length === 0 ? (
@@ -349,31 +359,61 @@ export const DashboardTab: React.FC<Props> = ({
           ) : (
             <div className="flex flex-wrap gap-2 text-xs">
               {(today.applied_by_date || []).map((row: any) => (
-                <div
+                <button
                   key={row.date}
-                  className="inline-flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-1.5"
+                  type="button"
+                  onClick={() =>
+                    onOpenDiscoveryPreset
+                      ? onOpenDiscoveryPreset({
+                          bucket: "applied",
+                          appliedDateFilter: row.date,
+                          sortBy: "latest_applied",
+                        })
+                      : onNavigateTab(1)
+                  }
+                  title={`Filter Applied jobs submitted on ${row.date}`}
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-1.5 hover:border-indigo-500/50 hover:bg-slate-900"
                 >
                   <span className="font-mono text-slate-300">{row.date}</span>
                   <span className="rounded-full bg-emerald-950 px-2 py-0.5 font-semibold text-emerald-300">
                     {row.count}
                   </span>
-                </div>
+                </button>
               ))}
             </div>
           )}
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-          <div className="mb-3 flex items-center justify-between">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-white">Follow-Up Due (Applied ≥ 7 Days Ago)</h3>
-            <span className="rounded bg-amber-950 px-2 py-0.5 text-[11px] font-semibold text-amber-300">
-              {today.follow_ups_due_count ?? 0} due
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="rounded bg-amber-950 px-2 py-0.5 text-[11px] font-semibold text-amber-300">
+                {today.follow_ups_due_count ?? 0} due
+              </span>
+              {(today.follow_ups_due_count ?? 0) > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenDiscoveryPreset
+                      ? onOpenDiscoveryPreset({
+                          bucket: "applied",
+                          appliedDateFilter: "followup_7d",
+                          sortBy: "oldest_applied",
+                        })
+                      : onNavigateTab(1)
+                  }
+                  className="text-xs font-medium text-indigo-400 hover:underline"
+                >
+                  Open All Due in Discovery →
+                </button>
+              )}
+            </div>
           </div>
           {(today.follow_up_queue || []).length === 0 ? (
             <p className="text-xs text-slate-500">No applications have crossed 7 days yet.</p>
           ) : (
-            <div className="max-h-56 space-y-2 overflow-auto">
+            <div className="max-h-72 space-y-2 overflow-auto">
               {(today.follow_up_queue || []).map((item: any) => (
                 <div
                   key={item.id}

@@ -883,7 +883,7 @@ class StateDB:
             "synced_today": synced_today,
             "applied_today": applied_today,
             "follow_ups_due_count": len(follow_up_queue),
-            "follow_up_queue": follow_up_queue[:12],
+            "follow_up_queue": follow_up_queue[:200],
             "applied_by_date": applied_by_date[:14],
             "ready_to_apply_links": ready_links,
         }

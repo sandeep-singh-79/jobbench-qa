@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   CalendarClock,
@@ -22,6 +22,12 @@ interface Props {
   jobs: JobRecord[];
   portals: Record<string, any>;
   dailySchedule?: { lookback_hours?: number; window_label?: string };
+  preset?: {
+    bucket?: "open" | "applied" | "discarded";
+    appliedDateFilter?: string;
+    sortBy?: "priority" | "latest_discovered" | "earliest_expiry" | "highest_fit" | "latest_applied" | "oldest_applied";
+    key: number;
+  } | null;
   onDiscover: (payload: Record<string, unknown>) => Promise<void>;
   onDiscoverBatch: (rawFindings: string, logToReports: boolean) => Promise<void>;
   onDailyScan: (logToReports: boolean, lookbackHours?: number) => Promise<void>;
@@ -39,6 +45,7 @@ export const DiscoveryTab: React.FC<Props> = ({
   jobs,
   portals,
   dailySchedule,
+  preset,
   onDiscover,
   onDiscoverBatch,
   onDailyScan,
@@ -74,6 +81,20 @@ export const DiscoveryTab: React.FC<Props> = ({
     "priority" | "latest_discovered" | "earliest_expiry" | "highest_fit" | "latest_applied" | "oldest_applied"
   >("priority");
   const [searchQuery, setSearchQuery] = useState("");
+
+  useEffect(() => {
+    if (!preset) return;
+    if (preset.bucket) {
+      setBucketTab(preset.bucket);
+      if (preset.bucket !== "open") setStatusFilter("");
+    }
+    if (preset.appliedDateFilter !== undefined) {
+      setAppliedDateFilter(preset.appliedDateFilter);
+    }
+    if (preset.sortBy) {
+      setSortBy(preset.sortBy);
+    }
+  }, [preset]);
 
   const appliedDateOptions = useMemo(() => {
     const s = new Set<string>();

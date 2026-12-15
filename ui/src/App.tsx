@@ -43,6 +43,12 @@ export default function App() {
   const [dashboard, setDashboard] = useState<any>(null);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [selectedJobId, setSelectedJobId] = useState<number | null>(null);
+  const [discoveryPreset, setDiscoveryPreset] = useState<{
+    bucket?: "open" | "applied" | "discarded";
+    appliedDateFilter?: string;
+    sortBy?: "priority" | "latest_discovered" | "earliest_expiry" | "highest_fit" | "latest_applied" | "oldest_applied";
+    key: number;
+  } | null>(null);
   const [jobDetail, setJobDetail] = useState<any>(null);
   const [config, setConfig] = useState<any>(null);
   const [permissions, setPermissions] = useState<any[]>([]);
@@ -300,6 +306,10 @@ export default function App() {
                 if (jid !== undefined) setSelectedJobId(jid);
                 setActiveTab(tab);
               }}
+              onOpenDiscoveryPreset={(preset) => {
+                setDiscoveryPreset({ ...preset, key: Date.now() });
+                setActiveTab(1);
+              }}
             />
             {activity.length > 0 && (
               <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 text-xs">
@@ -337,6 +347,7 @@ export default function App() {
             jobs={jobs}
             portals={config?.portals || {}}
             dailySchedule={dashboard?.daily_schedule}
+            preset={discoveryPreset}
             busy={busy}
             onDiscover={(payload) =>
               runAction(
