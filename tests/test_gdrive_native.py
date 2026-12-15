@@ -512,3 +512,51 @@ def test_run_generate_uploads_to_drive_when_drive_native_enabled(tmp_path: Path,
     assert Path(res_deferred["cv_path"]).exists()
     assert res_deferred["uploads"]["synced"] is False
     assert "temporary drive error" in res_deferred["uploads"]["error"]
+
+
+def test_upload_resolves_when_cli_returns_non_json(tmp_path: Path, monkeypatch) -> None:
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.app.dry_run = False
+    monkeypatch.setenv("GDRIVE_APPLICATIONS_FOLDER_ID", "apps-root")
+
+    cv_path = tmp_path / "CV_DXC.docx"
+    cl_path = tmp_path / "CL_DXC.docx"
+    notes_path = tmp_path / "Recruiter_Audit_Notes.md"
+    cv_path.write_bytes(b"cv-bytes")
+    cl_path.write_bytes(b"cl-bytes")
+    notes_path.write_text("# Notes", encoding="utf-8")
+
+    uploaded: set[str] = set()
+
+    def fake_run_cli(self, cmd: list[str]) -> str:
+        if cmd[:3] == ["gdrive", "readonly", "ls"]:
+            target = cmd[3]
+            if target == "apps-root":
+                return json.dumps([{"id": "date-id", "name": "2026-12-15", "mimeType": "application/vnd.google-apps.folder"}])
+            if target == "date-id":
+                return json.dumps([{"id": "comp-id", "name": "DXC_Technology", "mimeType": "application/vnd.google-apps.folder"}])
+            if target == "comp-id":
+                return json.dumps(
+                    [
+                        {
+                            "id": f"id-{name}",
+                            "name": name,
+                            "size": "7",
+                            "mimeType": "text/markdown",
+                            "webViewLink": f"https://drive.google.com/file/d/id-{name}/view",
+                        }
+                        for name in sorted(uploaded)
+                    ]
+                )
+        if cmd[:3] == ["gdrive", "mutate", "upload"]:
+            uploaded.add(Path(cmd[3]).name)
+            return f"Uploaded {Path(cmd[3]).name} successfully"
+        return "{}"
+
+    monkeypatch.setattr(GoogleDriveClient, "_run_cli", fake_run_cli)
+    drive = GoogleDriveClient(cfg, dry_run=False)
+    res = drive.upload_application_artifacts("DXC_Technology", cv_path, cl_path, audit_notes_path=notes_path, date_str="2026-12-15")
+
+    assert res["cv_url"] == "https://drive.google.com/file/d/id-CV_DXC.docx/view"
+    assert res["cover_letter_url"] == "https://drive.google.com/file/d/id-CL_DXC.docx/view"
+    assert res["audit_notes_url"] == "https://drive.google.com/file/d/id-Recruiter_Audit_Notes.md/view"

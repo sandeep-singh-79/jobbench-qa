@@ -350,7 +350,12 @@ class GoogleDriveClient:
         cmd = ["gdrive", "mutate", "mkdir", name, "--parent", parent_id, "--json"]
         created = self._run_cli(cmd)
         data = self._parse_cli_json(created, cmd)
-        return str(data["id"])
+        if data.get("id"):
+            return str(data["id"])
+        for item in self._ls_folder(parent_id):
+            if item.get("name") == name and item.get("mimeType") == "application/vnd.google-apps.folder" and item.get("id"):
+                return str(item["id"])
+        raise RuntimeError(f"Folder '{name}' could not be resolved after mkdir.")
 
     def upload_application_artifacts(
         self,
@@ -400,14 +405,22 @@ class GoogleDriveClient:
         }
 
     def _parse_cli_json(self, out: str, cmd: list[str]) -> dict[str, Any]:
+        """Parse CLI JSON output, tolerating leading/human status text after exit 0."""
         text = out.strip()
         if not text:
-            raise RuntimeError(
-                f"Empty output from '{' '.join(cmd)}'. If running inside an agent sandbox wrapper, "
-                "run 'sync' via the sandboxed CLI with plugin write permission granted or start the server from your native terminal."
-            )
-        parsed = json.loads(text)
-        return parsed if isinstance(parsed, dict) else {}
+            return {}
+        try:
+            parsed = json.loads(text)
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            idx = text.find("{")
+            if idx != -1:
+                try:
+                    parsed, _ = json.JSONDecoder().raw_decode(text, idx)
+                    return parsed if isinstance(parsed, dict) else {}
+                except json.JSONDecodeError:
+                    pass
+            return {}
 
     def _upload_or_update_file(
         self,
@@ -427,7 +440,15 @@ class GoogleDriveClient:
 
         cmd = ["gdrive", "mutate", "upload", str(local_path), "--parent", comp_id, "--json"]
         res = self._parse_cli_json(self._run_cli(cmd), cmd)
-        return str(res.get("webViewLink", f"https://drive.google.com/file/d/{res.get('id', '')}/view"))
+        if res.get("webViewLink") or res.get("id"):
+            return str(res.get("webViewLink", f"https://drive.google.com/file/d/{res.get('id', '')}/view"))
+
+        # Some gdrive CLI versions print plain text on upload even with --json; resolve uploaded file by name.
+        for item in self._ls_folder(comp_id):
+            if item.get("name") == local_path.name and item.get("id"):
+                fid = str(item["id"])
+                return str(item.get("webViewLink", f"https://drive.google.com/file/d/{fid}/view"))
+        return ""
 
     @staticmethod
     def _build_tracker_row(job: dict[str, Any], drive_folder_path: str) -> list[str]:
