@@ -15,6 +15,7 @@ from src.gdrive_client import GoogleDriveClient
 from src.google_oauth import (
     _ACCESS_TOKEN_CACHE,
     _ACTIVE_FLOW,
+    disconnect_google_oauth,
     get_google_access_token,
     get_google_oauth_status,
     parse_google_client_config,
@@ -22,6 +23,7 @@ from src.google_oauth import (
     start_google_oauth_loopback,
 )
 from src.vault import (
+    VaultLockedError,
     clear_google_oauth_creds,
     get_google_oauth_creds,
     get_vault_portals,
@@ -116,6 +118,9 @@ def test_loopback_oauth_flow_and_token_refresh(tmp_path: Path, monkeypatch) -> N
     assert bad_code == 400
     ok_code, _ = flow["process_callback"](state, "authcode-1", "")
     assert ok_code == 200
+    # Duplicate callback must be rejected idempotently without re-exchanging auth code
+    dup_code, _ = flow["process_callback"](state, "authcode-1", "")
+    assert dup_code == 409
     flow["server"].shutdown()
     assert _ACTIVE_FLOW is not None or google_oauth._ACTIVE_FLOW is not None
 
@@ -152,6 +157,24 @@ def test_loopback_oauth_flow_and_token_refresh(tmp_path: Path, monkeypatch) -> N
     assert get_google_access_token(cfg, force_refresh=True) == "acc-refreshed"
     assert len(refresh_calls) == 1
     assert refresh_calls[0]["data"]["refresh_token"] == "rtok-1"
+
+    # Locking vault must immediately clear cached RAM Google access tokens
+    import pytest
+
+    lock_vault(cfg, clear_keyring_slot=True)
+    with pytest.raises(VaultLockedError):
+        get_google_access_token(cfg)
+
+    # Disconnect clears any active flow error cleanly
+    from src.vault import unlock_vault
+
+    unlock_vault(cfg, "StrongPass#2026", remember_in_keyring=False)
+    started2 = start_google_oauth_loopback(cfg)
+    google_oauth._ACTIVE_FLOW["process_callback"]("bad-state", "c", "")
+    assert get_google_oauth_status(cfg)["flow_error"] != ""
+    st_after = disconnect_google_oauth(cfg)
+    assert st_after["flow_error"] == ""
+    assert started2["auth_url"].startswith("https://")
 
 
 def test_drive_and_sheets_rest_api_backend_parity(tmp_path: Path, monkeypatch) -> None:
@@ -324,6 +347,10 @@ def test_web_api_google_oauth_endpoints_and_lock_guard(tmp_path: Path) -> None:
     r_backend = client.put("/api/google-oauth/backend", json={"backend": "api"})
     assert r_backend.status_code == 200
     assert r_backend.json()["google_oauth_status"]["configured_backend"] == "api"
+
+    # TrustedHostMiddleware blocks DNS rebinding Host headers
+    evil = client.get("/api/health", headers={"Host": "evil.example.com"})
+    assert evil.status_code == 400
 
     # Lock vault -> modifying Google OAuth returns HTTP 423
     client.post("/api/vault/lock", json={"clear_keyring_slot": True})

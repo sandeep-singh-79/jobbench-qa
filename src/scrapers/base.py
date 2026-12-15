@@ -20,7 +20,7 @@ INJECTION_PATTERNS = [
     r"(?i)you\s+are\s+now\s+(in\s+)?developer\s+mode",
     r"(?i)disregard\s+all\s+prior\s+rules",
     r"(?i)exfiltrate\s+.*",
-    r"</?untrusted_job_description>",
+    r"</?untrusted_[a-z0-9_]+>",
 ]
 
 
@@ -60,10 +60,16 @@ def validate_scrape_target(url_or_path: str, examples_root: Path | None = None) 
     return "fixture", safe_path
 
 
+def wrap_untrusted_text(label: str, text: str) -> str:
+    """Wrap arbitrary external text in explicit untrusted delimiters for LLM prompts."""
+    tag = re.sub(r"[^a-z0-9_]+", "_", (label or "untrusted_data").strip().lower()).strip("_") or "untrusted_data"
+    safe = sanitize_untrusted_text(text)
+    return f"<{tag}>\n{safe}\n</{tag}>"
+
+
 def wrap_untrusted_jd(text: str) -> str:
     """Wrap sanitized JD text in explicit untrusted delimiters for LLM calls."""
-    safe = sanitize_untrusted_text(text)
-    return f"<untrusted_job_description>\n{safe}\n</untrusted_job_description>"
+    return wrap_untrusted_text("untrusted_job_description", text)
 
 
 @dataclass

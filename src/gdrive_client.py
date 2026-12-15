@@ -468,6 +468,8 @@ class GoogleDriveClient:
 
         comp_id = str(company_folder["id"])
         comp_folder_name = Path(str(company_folder.get("name", folder_slug))).name
+        if comp_folder_name in ("", ".", ".."):
+            comp_folder_name = folder_slug
         dest_dir = ensure_within_dir(staging_root / target_date / comp_folder_name, staging_root)
         dest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -782,7 +784,7 @@ class GoogleDriveClient:
         row_values: list[str],
     ) -> str:
         """Update existing matching row in place or append cleanly (never overwrites unrelated columns)."""
-        read_range = f"'{tab_name}'!{start_col}{header_row_num}:{end_col}250"
+        read_range = f"'{tab_name}'!{start_col}{header_row_num}:{end_col}1000"
         existing = self._read_sheet_rows(sheet_id, read_range)
         idx_a, idx_b = match_col_indices
         match = self._find_matching_sheet_row(
@@ -804,7 +806,7 @@ class GoogleDriveClient:
             self._batch_sheet_op(sheet_id, "write", target_range, write_row)
             return f"updated:{target_range}"
 
-        append_range = f"'{tab_name}'!{start_col}{header_row_num}:{end_col}250"
+        append_range = f"'{tab_name}'!{start_col}{header_row_num}:{end_col}1000"
         self._batch_sheet_op(sheet_id, "append", append_range, row_values)
         return f"appended:{append_range}"
 

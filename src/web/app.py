@@ -8,6 +8,7 @@ from typing import Any, Literal
 import yaml
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -96,6 +97,10 @@ def create_app(
 ) -> FastAPI:
     app = FastAPI(title="Agentic Job Ops Dashboard", version="0.1.0")
     app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=["127.0.0.1", "localhost", "testserver"],
+    )
+    app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://127.0.0.1:5173", "http://localhost:5173", "http://127.0.0.1:8420"],
         allow_methods=["*"],
@@ -107,6 +112,7 @@ def create_app(
             config_path=config_path,
             dry_run=dry_run,
             db_path_override=db_path_override,
+            env_path_override=env_path_override,
         )
 
     @app.get("/api/health")

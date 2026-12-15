@@ -124,9 +124,43 @@ def save_google_oauth_client(
     return get_google_oauth_status(cfg)
 
 
+def clear_google_access_token_cache(vault_path: Path | None = None) -> None:
+    """Evict cached in-memory Google access tokens (all vaults or a specific resolved vault)."""
+    if vault_path is None:
+        _ACCESS_TOKEN_CACHE.clear()
+    else:
+        _ACCESS_TOKEN_CACHE.pop(vault_path.resolve(), None)
+
+
+def _extract_oauth_error(resp: httpx.Response) -> str:
+    try:
+        err_json = resp.json()
+        if isinstance(err_json, dict):
+            code = str(err_json.get("error", "") or "").strip()
+            desc = str(err_json.get("error_description", "") or "").strip()
+            if code and desc:
+                return f"{code}: {desc}"[:180]
+            if code or desc:
+                return (code or desc)[:180]
+    except ValueError:
+        pass
+    return f"HTTP {resp.status_code}"
+
+
 def disconnect_google_oauth(cfg: AppConfig) -> dict[str, Any]:
-    """Clear stored Google OAuth credentials from the encrypted vault and RAM cache."""
-    _ACCESS_TOKEN_CACHE.pop(resolve_path(cfg.storage.vault_file).resolve(), None)
+    """Clear stored Google OAuth credentials, RAM token cache, and any active loopback flow."""
+    global _ACTIVE_FLOW
+
+    clear_google_access_token_cache(resolve_path(cfg.storage.vault_file))
+    with _FLOW_LOCK:
+        old = _ACTIVE_FLOW
+        if old and isinstance(old.get("server"), HTTPServer):
+            try:
+                old["server"].shutdown()
+                old["server"].server_close()
+            except OSError:
+                pass
+        _ACTIVE_FLOW = None
     clear_google_oauth_creds(cfg)
     return get_google_oauth_status(cfg)
 
@@ -169,7 +203,7 @@ def exchange_code_for_tokens(
             },
         )
         if resp.status_code != 200:
-            raise RuntimeError(f"Google token exchange failed (HTTP {resp.status_code}): {resp.text[:300]}")
+            raise RuntimeError(f"Google token exchange failed ({_extract_oauth_error(resp)}).")
         tok = resp.json()
         access_token = str(tok.get("access_token", "")).strip()
         refresh_token = str(tok.get("refresh_token", "")).strip()
@@ -220,7 +254,7 @@ def get_google_access_token(cfg: AppConfig, *, force_refresh: bool = False, time
             },
         )
         if resp.status_code != 200:
-            raise RuntimeError(f"Google OAuth token refresh failed (HTTP {resp.status_code}): {resp.text[:300]}")
+            raise RuntimeError(f"Google OAuth token refresh failed ({_extract_oauth_error(resp)}).")
         data = resp.json()
     access_token = str(data.get("access_token", "")).strip()
     if not access_token:
@@ -254,6 +288,7 @@ def start_google_oauth_loopback(
     state = secrets.token_urlsafe(24)
     vault_key = resolve_path(cfg.storage.vault_file).resolve()
     done_event = threading.Event()
+    cb_lock = threading.Lock()
     flow_state: dict[str, Any] = {"done": False, "error": "", "event": done_event}
 
     with _FLOW_LOCK:
@@ -267,51 +302,60 @@ def start_google_oauth_loopback(
         _ACTIVE_FLOW = flow_state
 
     def _process_callback(recv_state: str, code: str, err_param: str) -> tuple[int, str]:
-        if err_param:
-            flow_state["error"] = f"Google OAuth declined: {err_param}"
-            return 400, f"<h3>Google OAuth Error</h3><p>{html.escape(err_param)}</p>"
-        if not code or not secrets.compare_digest(recv_state, state):
-            flow_state["error"] = "Invalid or missing OAuth state/code in callback."
-            return 400, "<h3>Invalid OAuth Callback</h3><p>State mismatch or missing code.</p>"
-        try:
-            tok = exchange_code_for_tokens(
-                client_id=cid,
-                client_secret=csec,
-                code=code,
-                redirect_uri=redirect_uri,
-                code_verifier=verifier,
-            )
-            existing = get_google_oauth_creds(cfg) or {}
-            refresh_token = tok["refresh_token"] or str(existing.get("refresh_token", "") or "")
-            if not refresh_token:
-                raise RuntimeError(
-                    "Google did not return a refresh_token. Revoke prior app consent at myaccount.google.com/permissions and retry."
+        with cb_lock:
+            if flow_state["done"]:
+                return 409, "<h3>OAuth Callback Already Processed</h3><p>You may close this tab.</p>"
+            if err_param:
+                flow_state["error"] = f"Google OAuth declined: {err_param}"
+                flow_state["done"] = True
+                done_event.set()
+                return 400, f"<h3>Google OAuth Error</h3><p>{html.escape(err_param)}</p>"
+            if not code or not secrets.compare_digest(recv_state, state):
+                flow_state["error"] = "Invalid or missing OAuth state/code in callback."
+                return 400, "<h3>Invalid OAuth Callback</h3><p>State mismatch or missing code.</p>"
+            try:
+                tok = exchange_code_for_tokens(
+                    client_id=cid,
+                    client_secret=csec,
+                    code=code,
+                    redirect_uri=redirect_uri,
+                    code_verifier=verifier,
                 )
-            save_google_oauth_creds(
-                cfg,
-                {
-                    "client_id": cid,
-                    "client_secret": csec,
-                    "refresh_token": refresh_token,
-                    "scopes": list(GOOGLE_OAUTH_SCOPES),
-                    "email": tok.get("email") or str(existing.get("email", "") or ""),
-                    "connected_at": datetime.now(UTC).isoformat(),
-                },
-            )
-            ttl = max(120, int(tok.get("expires_in", 3600) or 3600))
-            _ACCESS_TOKEN_CACHE[vault_key] = (tok["access_token"], time.time() + ttl)
-            flow_state["error"] = ""
-            who = html.escape(tok.get("email") or "Google account")
-            return (
-                200,
-                (
-                    f"<h3>Connected {who}</h3>"
-                    "<p>Google Drive &amp; Sheets OAuth token saved encrypted in your vault. You may close this tab.</p>"
-                ),
-            )
-        except Exception as exc:  # noqa: BLE001
-            flow_state["error"] = str(exc)
-            return 500, f"<h3>OAuth Connection Failed</h3><p>{html.escape(str(exc))}</p>"
+                existing = get_google_oauth_creds(cfg) or {}
+                refresh_token = tok["refresh_token"] or str(existing.get("refresh_token", "") or "")
+                if not refresh_token:
+                    raise RuntimeError(
+                        "Google did not return a refresh_token. Revoke prior app consent at myaccount.google.com/permissions and retry."
+                    )
+                save_google_oauth_creds(
+                    cfg,
+                    {
+                        "client_id": cid,
+                        "client_secret": csec,
+                        "refresh_token": refresh_token,
+                        "scopes": list(GOOGLE_OAUTH_SCOPES),
+                        "email": tok.get("email") or str(existing.get("email", "") or ""),
+                        "connected_at": datetime.now(UTC).isoformat(),
+                    },
+                )
+                ttl = max(120, int(tok.get("expires_in", 3600) or 3600))
+                _ACCESS_TOKEN_CACHE[vault_key] = (tok["access_token"], time.time() + ttl)
+                flow_state["error"] = ""
+                flow_state["done"] = True
+                done_event.set()
+                who = html.escape(tok.get("email") or "Google account")
+                return (
+                    200,
+                    (
+                        f"<h3>Connected {who}</h3>"
+                        "<p>Google Drive &amp; Sheets OAuth token saved encrypted in your vault. You may close this tab.</p>"
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001
+                flow_state["error"] = str(exc)
+                flow_state["done"] = True
+                done_event.set()
+                return 500, f"<h3>OAuth Connection Failed</h3><p>{html.escape(str(exc))}</p>"
 
     flow_state["process_callback"] = _process_callback
 
@@ -332,9 +376,9 @@ def start_google_oauth_loopback(
                 (qs.get("error") or [""])[0],
             )
             self._write_html(status_code, body)
-            flow_state["done"] = True
-            done_event.set()
-            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            if flow_state["done"]:
+                done_event.set()
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
 
         def _write_html(self, status_code: int, inner_html: str) -> None:
             payload = (

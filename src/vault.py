@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import threading
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -27,6 +28,7 @@ MIN_PASSPHRASE_LEN = 8
 
 # In-memory DEK cache keyed by resolved vault Path (never written to disk plaintext)
 _SESSION_DEKS: dict[Path, bytes] = {}
+_VAULT_IO_LOCK = threading.Lock()
 
 
 class VaultLockedError(RuntimeError):
@@ -302,77 +304,77 @@ def setup_or_rotate_vault(
     vault_path = _resolve_vault_path(cfg)
     resolved = vault_path.resolve()
     cred_path = _resolve_legacy_cred_path(cfg)
-    existing_env = load_vault_envelope(vault_path)
+    with _VAULT_IO_LOCK:
+        existing_env = load_vault_envelope(vault_path)
+        portals: dict[str, dict[str, str]] = {}
+        oauth: dict[str, Any] = {}
+        if existing_env is not None:
+            dek = _try_resolve_dek(vault_path, existing_env)
+            if dek is None:
+                if not current_passphrase:
+                    raise VaultLockedError("Existing vault is locked. Enter the current passphrase to rotate or unlock it.")
+                salt_old = _b64d(str(existing_env["salt_b64"]))
+                kek_old = _derive_passphrase_kek(
+                    current_passphrase,
+                    salt_old,
+                    n=int(existing_env.get("scrypt_n", SCRYPT_N)),
+                    r=int(existing_env.get("scrypt_r", SCRYPT_R)),
+                    p=int(existing_env.get("scrypt_p", SCRYPT_P)),
+                )
+                try:
+                    dek = _unwrap_dek(existing_env["passphrase_slot"], kek_old, b"passphrase-slot")
+                except InvalidTag as exc:
+                    raise ValueError("Current vault passphrase is incorrect.") from exc
+            decrypted = _decrypt_vault_data(dek, existing_env["payload"])
+            portals = decrypted["portals"]
+            oauth = decrypted["oauth"]
+            old_kr = existing_env.get("keyring_slot")
+            if isinstance(old_kr, dict) and old_kr.get("account"):
+                _keyring_delete_kek(str(old_kr["account"]))
+        else:
+            dek = os.urandom(32)
 
-    portals: dict[str, dict[str, str]] = {}
-    oauth: dict[str, Any] = {}
-    if existing_env is not None:
-        dek = _try_resolve_dek(vault_path, existing_env)
-        if dek is None:
-            if not current_passphrase:
-                raise VaultLockedError("Existing vault is locked. Enter the current passphrase to rotate or unlock it.")
-            salt_old = _b64d(str(existing_env["salt_b64"]))
-            kek_old = _derive_passphrase_kek(
-                current_passphrase,
-                salt_old,
-                n=int(existing_env.get("scrypt_n", SCRYPT_N)),
-                r=int(existing_env.get("scrypt_r", SCRYPT_R)),
-                p=int(existing_env.get("scrypt_p", SCRYPT_P)),
-            )
-            try:
-                dek = _unwrap_dek(existing_env["passphrase_slot"], kek_old, b"passphrase-slot")
-            except InvalidTag as exc:
-                raise ValueError("Current vault passphrase is incorrect.") from exc
-        decrypted = _decrypt_vault_data(dek, existing_env["payload"])
-        portals = decrypted["portals"]
-        oauth = decrypted["oauth"]
-        old_kr = existing_env.get("keyring_slot")
-        if isinstance(old_kr, dict) and old_kr.get("account"):
-            _keyring_delete_kek(str(old_kr["account"]))
-    else:
-        dek = os.urandom(32)
+        # Auto-migrate any plaintext entries sitting in credentials.local.yaml
+        legacy = _read_legacy_yaml_portals(cred_path)
+        for k, v in legacy.items():
+            portals.setdefault(k, v)
 
-    # Auto-migrate any plaintext entries sitting in credentials.local.yaml
-    legacy = _read_legacy_yaml_portals(cred_path)
-    for k, v in legacy.items():
-        portals.setdefault(k, v)
+        salt = os.urandom(16)
+        kek_pass = _derive_passphrase_kek(passphrase, salt)
+        passphrase_slot = _wrap_dek(dek, kek_pass, b"passphrase-slot")
 
-    salt = os.urandom(16)
-    kek_pass = _derive_passphrase_kek(passphrase, salt)
-    passphrase_slot = _wrap_dek(dek, kek_pass, b"passphrase-slot")
+        keyring_slot: dict[str, str] | None = None
+        if remember_in_keyring:
+            account_id = f"vault-{uuid.uuid4().hex[:16]}"
+            kek_kr = os.urandom(32)
+            if _keyring_set_kek(account_id, kek_kr):
+                keyring_slot = {
+                    "service": KEYRING_SERVICE,
+                    "account": account_id,
+                    **_wrap_dek(dek, kek_kr, b"keyring-slot"),
+                }
 
-    keyring_slot: dict[str, str] | None = None
-    if remember_in_keyring:
-        account_id = f"vault-{uuid.uuid4().hex[:16]}"
-        kek_kr = os.urandom(32)
-        if _keyring_set_kek(account_id, kek_kr):
-            keyring_slot = {
-                "service": KEYRING_SERVICE,
-                "account": account_id,
-                **_wrap_dek(dek, kek_kr, b"keyring-slot"),
-            }
+        new_env: dict[str, Any] = {
+            "version": 2,
+            "kdf": "scrypt",
+            "salt_b64": _b64e(salt),
+            "scrypt_n": SCRYPT_N,
+            "scrypt_r": SCRYPT_R,
+            "scrypt_p": SCRYPT_P,
+            "passphrase_slot": passphrase_slot,
+            "keyring_slot": keyring_slot,
+            "portal_index": sorted(portals.keys()),
+            "oauth_meta": _build_oauth_meta(oauth),
+            "payload": _encrypt_vault_data(dek, {"portals": portals, "oauth": oauth}),
+        }
+        _write_vault_envelope(vault_path, new_env)
+        _SESSION_DEKS[resolved] = dek
+        if legacy:
+            _scrub_legacy_yaml_passwords(cred_path)
 
-    new_env: dict[str, Any] = {
-        "version": 2,
-        "kdf": "scrypt",
-        "salt_b64": _b64e(salt),
-        "scrypt_n": SCRYPT_N,
-        "scrypt_r": SCRYPT_R,
-        "scrypt_p": SCRYPT_P,
-        "passphrase_slot": passphrase_slot,
-        "keyring_slot": keyring_slot,
-        "portal_index": sorted(portals.keys()),
-        "oauth_meta": _build_oauth_meta(oauth),
-        "payload": _encrypt_vault_data(dek, {"portals": portals, "oauth": oauth}),
-    }
-    _write_vault_envelope(vault_path, new_env)
-    _SESSION_DEKS[resolved] = dek
-    if legacy:
-        _scrub_legacy_yaml_passwords(cred_path)
-
-    status = get_vault_status(cfg)
-    status["migrated_legacy_count"] = len(legacy)
-    return status
+        status = get_vault_status(cfg)
+        status["migrated_legacy_count"] = len(legacy)
+        return status
 
 
 def unlock_vault(
@@ -436,17 +438,21 @@ def unlock_vault(
 
 
 def lock_vault(cfg: AppConfig, *, clear_keyring_slot: bool = False) -> dict[str, Any]:
-    """Lock the vault in RAM and optionally clear its OS Keyring cache slot."""
+    """Lock the vault in RAM (including cached OAuth access tokens) and optionally clear OS Keyring slot."""
+    from src.google_oauth import clear_google_access_token_cache
+
     vault_path = _resolve_vault_path(cfg)
-    _SESSION_DEKS.pop(vault_path.resolve(), None)
-    if clear_keyring_slot:
-        env = load_vault_envelope(vault_path)
-        if env is not None:
-            kr_slot = env.get("keyring_slot")
-            if isinstance(kr_slot, dict) and kr_slot.get("account"):
-                _keyring_delete_kek(str(kr_slot["account"]))
-            env["keyring_slot"] = None
-            _write_vault_envelope(vault_path, env)
+    with _VAULT_IO_LOCK:
+        _SESSION_DEKS.pop(vault_path.resolve(), None)
+        clear_google_access_token_cache(vault_path)
+        if clear_keyring_slot:
+            env = load_vault_envelope(vault_path)
+            if env is not None:
+                kr_slot = env.get("keyring_slot")
+                if isinstance(kr_slot, dict) and kr_slot.get("account"):
+                    _keyring_delete_kek(str(kr_slot["account"]))
+                env["keyring_slot"] = None
+                _write_vault_envelope(vault_path, env)
     return get_vault_status(cfg)
 
 
@@ -465,38 +471,40 @@ def get_vault_portals(cfg: AppConfig) -> dict[str, dict[str, str]]:
 def upsert_vault_portal(cfg: AppConfig, slug: str, email: str, password: str) -> Path:
     """Insert or update a portal entry inside an unlocked encrypted vault."""
     vault_path = _resolve_vault_path(cfg)
-    env = load_vault_envelope(vault_path)
-    if env is None:
-        raise FileNotFoundError("Encrypted vault is not initialized.")
-    dek = _try_resolve_dek(vault_path, env)
-    if dek is None:
-        raise VaultLockedError("Encrypted credential vault is locked. Unlock with Master Passphrase first.")
-    data = _decrypt_vault_data(dek, env["payload"])
-    data["portals"][slug] = {"email": email.strip(), "password": password}
-    env["portal_index"] = sorted(data["portals"].keys())
-    env["oauth_meta"] = _build_oauth_meta(data["oauth"])
-    env["payload"] = _encrypt_vault_data(dek, data)
-    return _write_vault_envelope(vault_path, env)
+    with _VAULT_IO_LOCK:
+        env = load_vault_envelope(vault_path)
+        if env is None:
+            raise FileNotFoundError("Encrypted vault is not initialized.")
+        dek = _try_resolve_dek(vault_path, env)
+        if dek is None:
+            raise VaultLockedError("Encrypted credential vault is locked. Unlock with Master Passphrase first.")
+        data = _decrypt_vault_data(dek, env["payload"])
+        data["portals"][slug] = {"email": email.strip(), "password": password}
+        env["portal_index"] = sorted(data["portals"].keys())
+        env["oauth_meta"] = _build_oauth_meta(data["oauth"])
+        env["payload"] = _encrypt_vault_data(dek, data)
+        return _write_vault_envelope(vault_path, env)
 
 
 def delete_vault_portal(cfg: AppConfig, slug: str) -> bool:
     """Delete a portal entry from an unlocked encrypted vault."""
     vault_path = _resolve_vault_path(cfg)
-    env = load_vault_envelope(vault_path)
-    if env is None:
-        return False
-    dek = _try_resolve_dek(vault_path, env)
-    if dek is None:
-        raise VaultLockedError("Encrypted credential vault is locked. Unlock with Master Passphrase first.")
-    data = _decrypt_vault_data(dek, env["payload"])
-    if slug not in data["portals"]:
-        return False
-    del data["portals"][slug]
-    env["portal_index"] = sorted(data["portals"].keys())
-    env["oauth_meta"] = _build_oauth_meta(data["oauth"])
-    env["payload"] = _encrypt_vault_data(dek, data)
-    _write_vault_envelope(vault_path, env)
-    return True
+    with _VAULT_IO_LOCK:
+        env = load_vault_envelope(vault_path)
+        if env is None:
+            return False
+        dek = _try_resolve_dek(vault_path, env)
+        if dek is None:
+            raise VaultLockedError("Encrypted credential vault is locked. Unlock with Master Passphrase first.")
+        data = _decrypt_vault_data(dek, env["payload"])
+        if slug not in data["portals"]:
+            return False
+        del data["portals"][slug]
+        env["portal_index"] = sorted(data["portals"].keys())
+        env["oauth_meta"] = _build_oauth_meta(data["oauth"])
+        env["payload"] = _encrypt_vault_data(dek, data)
+        _write_vault_envelope(vault_path, env)
+        return True
 
 
 def get_google_oauth_creds(cfg: AppConfig) -> dict[str, Any] | None:
@@ -516,33 +524,35 @@ def get_google_oauth_creds(cfg: AppConfig) -> dict[str, Any] | None:
 def save_google_oauth_creds(cfg: AppConfig, google_creds: dict[str, Any]) -> Path:
     """Persist Google OAuth client/token payload inside an unlocked encrypted vault."""
     vault_path = _resolve_vault_path(cfg)
-    env = load_vault_envelope(vault_path)
-    if env is None:
-        raise FileNotFoundError("Encrypted vault is not initialized. Set a Master Passphrase first.")
-    dek = _try_resolve_dek(vault_path, env)
-    if dek is None:
-        raise VaultLockedError("Encrypted credential vault is locked. Unlock with Master Passphrase first.")
-    data = _decrypt_vault_data(dek, env["payload"])
-    data["oauth"]["google"] = dict(google_creds)
-    env["oauth_meta"] = _build_oauth_meta(data["oauth"])
-    env["payload"] = _encrypt_vault_data(dek, data)
-    return _write_vault_envelope(vault_path, env)
+    with _VAULT_IO_LOCK:
+        env = load_vault_envelope(vault_path)
+        if env is None:
+            raise FileNotFoundError("Encrypted vault is not initialized. Set a Master Passphrase first.")
+        dek = _try_resolve_dek(vault_path, env)
+        if dek is None:
+            raise VaultLockedError("Encrypted credential vault is locked. Unlock with Master Passphrase first.")
+        data = _decrypt_vault_data(dek, env["payload"])
+        data["oauth"]["google"] = dict(google_creds)
+        env["oauth_meta"] = _build_oauth_meta(data["oauth"])
+        env["payload"] = _encrypt_vault_data(dek, data)
+        return _write_vault_envelope(vault_path, env)
 
 
 def clear_google_oauth_creds(cfg: AppConfig) -> bool:
     """Remove stored Google OAuth credentials from the encrypted vault."""
     vault_path = _resolve_vault_path(cfg)
-    env = load_vault_envelope(vault_path)
-    if env is None:
-        return False
-    dek = _try_resolve_dek(vault_path, env)
-    if dek is None:
-        raise VaultLockedError("Encrypted credential vault is locked. Unlock with Master Passphrase first.")
-    data = _decrypt_vault_data(dek, env["payload"])
-    if "google" not in data["oauth"]:
-        return False
-    del data["oauth"]["google"]
-    env["oauth_meta"] = _build_oauth_meta(data["oauth"])
-    env["payload"] = _encrypt_vault_data(dek, data)
-    _write_vault_envelope(vault_path, env)
-    return True
+    with _VAULT_IO_LOCK:
+        env = load_vault_envelope(vault_path)
+        if env is None:
+            return False
+        dek = _try_resolve_dek(vault_path, env)
+        if dek is None:
+            raise VaultLockedError("Encrypted credential vault is locked. Unlock with Master Passphrase first.")
+        data = _decrypt_vault_data(dek, env["payload"])
+        if "google" not in data["oauth"]:
+            return False
+        del data["oauth"]["google"]
+        env["oauth_meta"] = _build_oauth_meta(data["oauth"])
+        env["payload"] = _encrypt_vault_data(dek, data)
+        _write_vault_envelope(vault_path, env)
+        return True
