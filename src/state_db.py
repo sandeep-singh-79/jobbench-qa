@@ -168,6 +168,7 @@ class StateDB:
                     posted_date TEXT DEFAULT '',
                     discovery_date TEXT DEFAULT '',
                     expiry_date TEXT DEFAULT '',
+                    applied_date TEXT DEFAULT '',
                     jd_text TEXT DEFAULT '',
                     jd_hash TEXT DEFAULT '',
                     verification_status TEXT DEFAULT 'Active',
@@ -244,6 +245,9 @@ class StateDB:
                 conn.execute("ALTER TABLE jobs ADD COLUMN discovery_date TEXT DEFAULT '';")
             if "expiry_date" not in job_cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN expiry_date TEXT DEFAULT '';")
+            if "applied_date" not in job_cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN applied_date TEXT DEFAULT '';")
+            self._backfill_applied_dates(conn)
             cols = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(token_telemetry)").fetchall()
@@ -252,6 +256,57 @@ class StateDB:
                 conn.execute("ALTER TABLE token_telemetry ADD COLUMN cost_usd REAL DEFAULT 0.0;")
             if "budget_downgraded" not in cols:
                 conn.execute("ALTER TABLE token_telemetry ADD COLUMN budget_downgraded INTEGER DEFAULT 0;")
+
+    @staticmethod
+    def _iso_to_local_date(ts: str, timezone_name: str = "Asia/Kolkata") -> str:
+        raw = (ts or "").strip()
+        if not raw:
+            return ""
+        try:
+            dt = datetime.fromisoformat(raw)
+            if dt.tzinfo is None:
+                return raw[:10]
+            return dt.astimezone(ZoneInfo(timezone_name)).strftime("%Y-%m-%d")
+        except ValueError:
+            return _extract_date_iso(raw) or ""
+
+    def _backfill_applied_dates(self, conn: sqlite3.Connection) -> int:
+        """Populate missing applied_date for status='applied' rows from step_runs, Tracker/Report dates, or timestamps."""
+        missing = conn.execute(
+            "SELECT id, posted_date, discovery_date, updated_at, created_at FROM jobs WHERE status = 'applied' AND COALESCE(applied_date, '') = ''"
+        ).fetchall()
+        if not missing:
+            return 0
+        step_rows = conn.execute(
+            """
+            SELECT job_id, created_at FROM step_runs
+            WHERE step = 'decision' AND summary LIKE '%mark_applied%' AND job_id IS NOT NULL
+            ORDER BY id ASC
+            """
+        ).fetchall()
+        step_date_by_job: dict[int, str] = {}
+        for sr in step_rows:
+            jid = int(sr["job_id"])
+            if jid not in step_date_by_job:
+                local_d = self._iso_to_local_date(str(sr["created_at"] or ""))
+                if local_d:
+                    step_date_by_job[jid] = local_d
+
+        updated = 0
+        for r in missing:
+            jid = int(r["id"])
+            resolved = (
+                step_date_by_job.get(jid)
+                or _extract_date_iso(str(r["posted_date"] or ""))
+                or str(r["discovery_date"] or "").strip()
+                or self._iso_to_local_date(str(r["updated_at"] or ""))
+                or self._iso_to_local_date(str(r["created_at"] or ""))
+                or today_date_str()
+            )
+            if resolved:
+                conn.execute("UPDATE jobs SET applied_date = ? WHERE id = ?", (resolved, jid))
+                updated += 1
+        return updated
 
     def find_duplicate(
         self, company: str, title: str, external_id: str = "", url: str = ""
@@ -274,6 +329,10 @@ class StateDB:
         posted_date = str(payload.get("posted_date", today_date_str()))
         discovery_date = str(payload.get("discovery_date") or "").strip()
         expiry_date = str(payload.get("expiry_date") or _extract_expiry_date(posted_date, jd_text))
+        status_val = str(payload.get("status", "discovered"))
+        applied_date = str(payload.get("applied_date") or "").strip()
+        if not applied_date and status_val == "applied":
+            applied_date = _extract_date_iso(posted_date) or today_date_str()
         jd_hash = hashlib.sha256(jd_text.encode("utf-8")).hexdigest()[:16] if jd_text else ""
         now = utc_now_iso()
 
@@ -292,6 +351,7 @@ class StateDB:
                         verdict = ?,
                         discovery_date = CASE WHEN ? != '' THEN ? ELSE discovery_date END,
                         expiry_date = CASE WHEN ? != '' THEN ? ELSE expiry_date END,
+                        applied_date = CASE WHEN COALESCE(applied_date, '') = '' AND ? != '' THEN ? ELSE applied_date END,
                         updated_at = ?
                     WHERE id = ?
                     """,
@@ -307,6 +367,8 @@ class StateDB:
                         discovery_date,
                         expiry_date,
                         expiry_date,
+                        applied_date,
+                        applied_date,
                         now,
                         existing["id"],
                     ),
@@ -317,11 +379,11 @@ class StateDB:
                 """
                 INSERT INTO jobs (
                     dedup_key, external_id, portal, url, title, company, location,
-                    work_mode, salary, posted_date, discovery_date, expiry_date, jd_text, jd_hash,
+                    work_mode, salary, posted_date, discovery_date, expiry_date, applied_date, jd_text, jd_hash,
                     verification_status, fit_score, fit_breakdown_json, watchouts_json,
                     ats_collision_flag, ats_notes, verdict, status, archetype,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     dedup_key,
@@ -336,6 +398,7 @@ class StateDB:
                     posted_date,
                     discovery_date,
                     expiry_date,
+                    applied_date,
                     jd_text,
                     jd_hash,
                     str(payload.get("verification_status", "Active")),
@@ -345,7 +408,7 @@ class StateDB:
                     int(bool(payload.get("ats_collision_flag", False))),
                     str(payload.get("ats_notes", "")),
                     str(payload.get("verdict", "Hold")),
-                    str(payload.get("status", "discovered")),
+                    status_val,
                     str(payload.get("archetype", "")),
                     now,
                     now,
@@ -419,6 +482,13 @@ class StateDB:
         exp_ord = _date_ordinal_or_zero(expiry_date) if expiry_date else 0
         d["days_to_expiry"] = (exp_ord - today_ord) if (expiry_date and exp_ord and today_ord) else None
 
+        applied_date = str(d.get("applied_date") or "").strip()
+        d["applied_date"] = applied_date
+        app_ord = _date_ordinal_or_zero(applied_date) if applied_date else 0
+        d["days_since_applied"] = (
+            (today_ord - app_ord) if (d.get("status") == "applied" and applied_date and app_ord and today_ord) else None
+        )
+
         cat, _ = _categorize_channel(str(d.get("portal", "manual")), str(d.get("url", "")))
         d["channel_category"] = cat
         return d
@@ -426,9 +496,17 @@ class StateDB:
     def update_job_fields(self, job_id: int, **fields: Any) -> None:
         if not fields:
             return
+        stamp_if_empty = False
+        if fields.get("status") == "applied" and "applied_date" not in fields:
+            stamp_if_empty = True
         fields["updated_at"] = utc_now_iso()
-        cols = ", ".join(f"{k} = ?" for k in fields)
-        vals = list(fields.values()) + [job_id]
+        set_parts = [f"{k} = ?" for k in fields]
+        vals = list(fields.values())
+        if stamp_if_empty:
+            set_parts.append("applied_date = CASE WHEN COALESCE(applied_date, '') = '' THEN ? ELSE applied_date END")
+            vals.append(today_date_str())
+        cols = ", ".join(set_parts)
+        vals.append(job_id)
         with self._connect() as conn:
             conn.execute(f"UPDATE jobs SET {cols} WHERE id = ?", vals)
 
@@ -713,7 +791,8 @@ class StateDB:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT status, verdict, posted_date, discovery_date, verification_status, tracker_synced, created_at, updated_at
+                SELECT id, title, company, portal, url, status, verdict, posted_date, discovery_date,
+                       applied_date, verification_status, tracker_synced, created_at, updated_at
                 FROM jobs
                 """
             ).fetchall()
@@ -734,6 +813,10 @@ class StateDB:
         pending_approvals = 0
         in_review = 0
         synced_today = 0
+        applied_today = 0
+        applied_date_counts: dict[str, int] = {}
+        follow_up_queue: list[dict[str, Any]] = []
+        today_ord = _date_ordinal_or_zero(today_prefix)
 
         for r in rows:
             st = str(r["status"] or "")
@@ -763,6 +846,33 @@ class StateDB:
                 elif updated_today:
                     synced_today += 1
 
+            if st == "applied":
+                app_date = str(r["applied_date"] or "").strip()
+                if app_date == today_prefix:
+                    applied_today += 1
+                if app_date:
+                    applied_date_counts[app_date] = applied_date_counts.get(app_date, 0) + 1
+                    app_ord = _date_ordinal_or_zero(app_date)
+                    days_ago = (today_ord - app_ord) if (app_ord and today_ord) else 0
+                    if days_ago >= 7:
+                        follow_up_queue.append(
+                            {
+                                "id": int(r["id"]),
+                                "company": str(r["company"] or ""),
+                                "title": str(r["title"] or ""),
+                                "portal": str(r["portal"] or ""),
+                                "url": str(r["url"] or ""),
+                                "applied_date": app_date,
+                                "days_since_applied": days_ago,
+                            }
+                        )
+
+        follow_up_queue.sort(key=lambda x: (-x["days_since_applied"], x["company"]))
+        applied_by_date = [
+            {"date": d, "count": cnt}
+            for d, cnt in sorted(applied_date_counts.items(), key=lambda kv: kv[0], reverse=True)
+        ]
+
         return {
             "date": today_prefix,
             "total_identified": total_identified,
@@ -771,6 +881,10 @@ class StateDB:
             "pending_approvals": pending_approvals,
             "in_recruiter_review": in_review,
             "synced_today": synced_today,
+            "applied_today": applied_today,
+            "follow_ups_due_count": len(follow_up_queue),
+            "follow_up_queue": follow_up_queue[:12],
+            "applied_by_date": applied_by_date[:14],
             "ready_to_apply_links": ready_links,
         }
 

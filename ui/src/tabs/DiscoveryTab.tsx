@@ -67,10 +67,21 @@ export const DiscoveryTab: React.FC<Props> = ({
   const [expiryFilter, setExpiryFilter] = useState("");
   const [minFitFilter, setMinFitFilter] = useState("");
   const [discoveredWindowFilter, setDiscoveredWindowFilter] = useState("");
+  const [appliedDateFilter, setAppliedDateFilter] = useState("");
   const [directUrlOnly, setDirectUrlOnly] = useState(false);
   const [atsOnly, setAtsOnly] = useState(false);
-  const [sortBy, setSortBy] = useState<"priority" | "latest_discovered" | "earliest_expiry" | "highest_fit">("priority");
+  const [sortBy, setSortBy] = useState<
+    "priority" | "latest_discovered" | "earliest_expiry" | "highest_fit" | "latest_applied" | "oldest_applied"
+  >("priority");
   const [searchQuery, setSearchQuery] = useState("");
+
+  const appliedDateOptions = useMemo(() => {
+    const s = new Set<string>();
+    jobs.forEach((j) => {
+      if (j.status === "applied" && j.applied_date) s.add(j.applied_date);
+    });
+    return Array.from(s).sort((a, b) => b.localeCompare(a));
+  }, [jobs]);
 
   const bucketCounts = useMemo(() => {
     let open = 0;
@@ -158,6 +169,21 @@ export const DiscoveryTab: React.FC<Props> = ({
         if (discoveredWindowFilter === "7d" && (ageDays < 0 || ageDays > 7)) return false;
       }
 
+      if (bucketTab === "applied" && appliedDateFilter) {
+        const aStr = (j.applied_date || "").slice(0, 10);
+        if (!aStr) return false;
+        if (/^\d{4}-\d{2}-\d{2}$/.test(appliedDateFilter)) {
+          if (aStr !== appliedDateFilter) return false;
+        } else {
+          const aMs = new Date(`${aStr}T00:00:00Z`).getTime();
+          const ageDays = Math.floor((todayMs - aMs) / 86400000);
+          if (appliedDateFilter === "today" && ageDays !== 0) return false;
+          if (appliedDateFilter === "3d" && (ageDays < 0 || ageDays > 3)) return false;
+          if (appliedDateFilter === "7d" && (ageDays < 0 || ageDays > 7)) return false;
+          if (appliedDateFilter === "followup_7d" && ageDays < 7) return false;
+        }
+      }
+
       if (!q) return true;
       const hay = `${j.title} ${j.company} ${j.location} ${j.portal} ${j.channel_category || ""} ${j.jd_text}`.toLowerCase();
       return hay.includes(q);
@@ -179,6 +205,16 @@ export const DiscoveryTab: React.FC<Props> = ({
     };
 
     return [...list].sort((a, b) => {
+      if (sortBy === "latest_applied") {
+        const aCmp = (b.applied_date || "").localeCompare(a.applied_date || "");
+        if (aCmp !== 0) return aCmp;
+        return b.fit_score - a.fit_score || b.id - a.id;
+      }
+      if (sortBy === "oldest_applied") {
+        const aCmp = (a.applied_date || "9999-99-99").localeCompare(b.applied_date || "9999-99-99");
+        if (aCmp !== 0) return aCmp;
+        return b.fit_score - a.fit_score || a.id - b.id;
+      }
       if (sortBy === "latest_discovered") {
         const dCmp = (b.discovery_date || "").localeCompare(a.discovery_date || "");
         if (dCmp !== 0) return dCmp;
@@ -206,6 +242,7 @@ export const DiscoveryTab: React.FC<Props> = ({
     expiryFilter,
     minFitFilter,
     discoveredWindowFilter,
+    appliedDateFilter,
     directUrlOnly,
     atsOnly,
     sortBy,
@@ -214,6 +251,7 @@ export const DiscoveryTab: React.FC<Props> = ({
 
   const hasAnyFilter = Boolean(
     (bucketTab === "open" && statusFilter) ||
+      (bucketTab === "applied" && appliedDateFilter) ||
       portalFilter ||
       companyFilter ||
       locationFilter ||
@@ -227,6 +265,7 @@ export const DiscoveryTab: React.FC<Props> = ({
 
   const clearFilters = () => {
     setStatusFilter("");
+    setAppliedDateFilter("");
     setPortalFilter("");
     setCompanyFilter("");
     setLocationFilter("");
@@ -473,6 +512,14 @@ export const DiscoveryTab: React.FC<Props> = ({
                 onClick={() => {
                   setBucketTab(sub.id);
                   if (sub.id !== "open") setStatusFilter("");
+                  if (sub.id === "applied") {
+                    setSortBy("latest_applied");
+                  } else {
+                    setAppliedDateFilter("");
+                    if (sortBy === "latest_applied" || sortBy === "oldest_applied") {
+                      setSortBy("priority");
+                    }
+                  }
                 }}
                 className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
                   active
@@ -566,7 +613,7 @@ export const DiscoveryTab: React.FC<Props> = ({
             </div>
           </div>
 
-          <div className={`grid grid-cols-1 gap-2 sm:grid-cols-2 ${bucketTab === "open" ? "lg:grid-cols-5" : "lg:grid-cols-4"}`}>
+          <div className={`grid grid-cols-1 gap-2 sm:grid-cols-2 ${bucketTab === "open" || bucketTab === "applied" ? "lg:grid-cols-5" : "lg:grid-cols-4"}`}>
             <select
               value={expiryFilter}
               onChange={(e) => setExpiryFilter(e.target.value)}
@@ -592,6 +639,24 @@ export const DiscoveryTab: React.FC<Props> = ({
                 <option value="review_failed">Needs Revision (review_failed)</option>
                 <option value="ready_to_apply">Ready to Apply (ready/synced/prefill)</option>
                 <option value="hold">Hold / Decision Pending</option>
+              </select>
+            )}
+            {bucketTab === "applied" && (
+              <select
+                value={appliedDateFilter}
+                onChange={(e) => setAppliedDateFilter(e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+              >
+                <option value="">All Applied Dates</option>
+                <option value="today">Applied Today</option>
+                <option value="3d">Applied Last 3 Days</option>
+                <option value="7d">Applied Last 7 Days</option>
+                <option value="followup_7d">Applied 7+ Days Ago (Follow-Up Due)</option>
+                {appliedDateOptions.map((d) => (
+                  <option key={d} value={d}>
+                    Applied on {d}
+                  </option>
+                ))}
               </select>
             )}
             <select
@@ -620,6 +685,12 @@ export const DiscoveryTab: React.FC<Props> = ({
               onChange={(e) => setSortBy(e.target.value as any)}
               className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
             >
+              {bucketTab === "applied" && (
+                <>
+                  <option value="latest_applied">Sort: Latest Applied First</option>
+                  <option value="oldest_applied">Sort: Oldest Applied First (Follow-Up)</option>
+                </>
+              )}
               <option value="priority">Sort: Expiring Soon → Latest Discovered</option>
               <option value="latest_discovered">Sort: Latest Discovered First</option>
               <option value="earliest_expiry">Sort: Earliest Closing Date</option>
@@ -683,6 +754,22 @@ export const DiscoveryTab: React.FC<Props> = ({
                     <span className="rounded bg-slate-800 px-2 py-0.5 text-xs text-slate-300">{job.company}</span>
                     <span className="rounded bg-indigo-950 px-2 py-0.5 text-xs text-indigo-300">{job.work_mode}</span>
                     <span className="rounded bg-slate-800 px-2 py-0.5 text-xs text-slate-400">{job.status}</span>
+                    {job.status === "applied" && job.applied_date && (
+                      <span
+                        className={`rounded px-2 py-0.5 text-xs font-semibold ${
+                          typeof job.days_since_applied === "number" && job.days_since_applied >= 7
+                            ? "bg-amber-950 text-amber-300 ring-1 ring-amber-500/40"
+                            : "bg-emerald-950 text-emerald-300"
+                        }`}
+                      >
+                        Applied {job.applied_date}
+                        {typeof job.days_since_applied === "number"
+                          ? job.days_since_applied === 0
+                            ? " (Today)"
+                            : ` (${job.days_since_applied}d ago${job.days_since_applied >= 7 ? " • Follow-up due" : ""})`
+                          : ""}
+                      </span>
+                    )}
                     {dte !== null && (
                       <span
                         className={`rounded px-2 py-0.5 text-xs font-semibold ${

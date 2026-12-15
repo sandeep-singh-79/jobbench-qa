@@ -206,3 +206,52 @@ def test_list_jobs_orders_expiring_soon_then_latest_discovery(tmp_path: Path):
         "OlderNoExpiry",
         "AlreadyExpired",
     ]
+
+
+def test_applied_date_backfill_preservation_and_followup_snapshot(tmp_path: Path):
+    from datetime import datetime, timedelta
+
+    today_dt = datetime.strptime(today_date_str(), "%Y-%m-%d").date()
+    today_s = today_dt.strftime("%Y-%m-%d")
+    ten_days_ago = (today_dt - timedelta(days=10)).strftime("%Y-%m-%d")
+
+    db_file = tmp_path / "applied_backfill.db"
+    db = StateDB(db_file)
+    j1, _ = db.upsert_job(
+        {
+            "company": "FollowUpCorp",
+            "title": "Test Architect",
+            "posted_date": ten_days_ago,
+            "status": "applied",
+        }
+    )
+    j2, _ = db.upsert_job(
+        {
+            "company": "TodayAppliedCorp",
+            "title": "Principal SDET",
+            "posted_date": ten_days_ago,
+            "status": "ready_to_sync",
+        }
+    )
+    db.update_job_fields(j2, status="applied")
+
+    # Simulate legacy DB missing applied_date on j1, verify _init_schema backfills cleanly
+    with db._connect() as conn:
+        conn.execute("UPDATE jobs SET applied_date = '' WHERE id = ?", (j1,))
+    reopened = StateDB(db_file)
+    row1 = reopened.get_job(j1)
+    row2 = reopened.get_job(j2)
+    assert row1 is not None and row1["applied_date"] == ten_days_ago
+    assert row1["days_since_applied"] == 10
+    assert row2 is not None and row2["applied_date"] == today_s
+    assert row2["days_since_applied"] == 0
+
+    # Re-updating status to applied must preserve initial applied_date
+    reopened.update_job_fields(j1, status="applied")
+    assert reopened.get_job(j1)["applied_date"] == ten_days_ago
+
+    snap = reopened.get_today_snapshot()
+    assert snap["applied_today"] == 1
+    assert snap["follow_ups_due_count"] == 1
+    assert snap["follow_up_queue"][0]["company"] == "FollowUpCorp"
+    assert any(item["date"] == ten_days_ago and item["count"] == 1 for item in snap["applied_by_date"])

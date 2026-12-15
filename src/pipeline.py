@@ -1446,6 +1446,8 @@ def run_pull(
         summary = sanitize_untrusted_text(row.get("Review Summary & Fit", ""))
         actions = sanitize_untrusted_text(row.get("Action Items", ""))
         notes = f"{summary}\n{actions}".strip()
+        raw_tracker_date = row.get("Date Logged / Applied", "")
+        applied_date = (_extract_date_iso(raw_tracker_date) or "") if status == "applied" else ""
 
         existing = db.find_duplicate(company=company, title=title, url=url)
         jid, is_new = db.upsert_job(
@@ -1457,7 +1459,8 @@ def run_pull(
                 "company": company,
                 "location": location,
                 "work_mode": infer_work_mode(location, notes),
-                "posted_date": row.get("Date Logged / Applied", "") or today_date_str(),
+                "posted_date": raw_tracker_date or today_date_str(),
+                "applied_date": applied_date,
                 "jd_text": notes,
                 "verification_status": "Imported from Tracker",
                 "fit_score": existing["fit_score"] if existing else 7.5,
@@ -1466,7 +1469,10 @@ def run_pull(
                 "archetype": choose_archetype({"title": title, "jd_text": notes}, cfg.candidate.archetypes),
             }
         )
-        db.update_job_fields(jid, status=status, tracker_synced=1)
+        if applied_date:
+            db.update_job_fields(jid, status=status, tracker_synced=1, applied_date=applied_date)
+        else:
+            db.update_job_fields(jid, status=status, tracker_synced=1)
         if is_new:
             imported += 1
         else:
@@ -1490,6 +1496,9 @@ def run_pull(
         )
         if existing is not None:
             continue
+        rep_posted = row.get("Posting Date", "") or today_date_str()
+        rep_disc = _extract_date_iso(row.get("_tab", "")) or _extract_date_iso(rep_posted) or today_date_str()
+        rep_applied = (_extract_date_iso(rep_posted) or rep_disc) if status == "applied" else ""
         jid, is_new = db.upsert_job(
             {
                 "dedup_key": make_dedup_key(company, title, url=url),
@@ -1500,8 +1509,9 @@ def run_pull(
                 "location": location,
                 "work_mode": infer_work_mode(location, flags),
                 "salary": sanitize_untrusted_text(row.get("Salary Range", "Undisclosed")),
-                "posted_date": row.get("Posting Date", "") or today_date_str(),
-                "discovery_date": _extract_date_iso(row.get("_tab", "")) or _extract_date_iso(row.get("Posting Date", "")) or today_date_str(),
+                "posted_date": rep_posted,
+                "discovery_date": rep_disc,
+                "applied_date": rep_applied,
                 "jd_text": flags,
                 "verification_status": "Imported from Daily Report",
                 "fit_score": 7.0,

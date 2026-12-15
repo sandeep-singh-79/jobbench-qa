@@ -157,7 +157,11 @@ export const DashboardTab: React.FC<Props> = ({
             sub: "Logged or discovered today",
           },
           { label: "Pending Human Approval", val: today.pending_approvals ?? 0, sub: "Awaiting Phase B gate" },
-          { label: "In Recruiter Review", val: today.in_recruiter_review ?? 0, sub: "Drafted or < 7.0 gate" },
+          {
+            label: "Applied Today / Follow-Ups",
+            val: `${today.applied_today ?? 0} / ${today.follow_ups_due_count ?? 0}`,
+            sub: "Applied today / 7d+ follow-up due",
+          },
           { label: "Synced Today", val: today.synced_today ?? 0, sub: "Drive + Tracker updated" },
         ].map((card) => (
           <div key={card.label} className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
@@ -324,6 +328,79 @@ export const DashboardTab: React.FC<Props> = ({
               ))
             )}
           </div>
+        </div>
+      </div>
+
+      {/* Applied Activity by Date & Follow-Up Queue (7d+) */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-white">Applications Submitted by Date</h3>
+            <button
+              type="button"
+              onClick={() => onNavigateTab(1)}
+              className="text-xs text-indigo-400 hover:underline"
+            >
+              View in Discovery →
+            </button>
+          </div>
+          {(today.applied_by_date || []).length === 0 ? (
+            <p className="text-xs text-slate-500">No dated applications recorded yet.</p>
+          ) : (
+            <div className="flex flex-wrap gap-2 text-xs">
+              {(today.applied_by_date || []).map((row: any) => (
+                <div
+                  key={row.date}
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-1.5"
+                >
+                  <span className="font-mono text-slate-300">{row.date}</span>
+                  <span className="rounded-full bg-emerald-950 px-2 py-0.5 font-semibold text-emerald-300">
+                    {row.count}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-white">Follow-Up Due (Applied ≥ 7 Days Ago)</h3>
+            <span className="rounded bg-amber-950 px-2 py-0.5 text-[11px] font-semibold text-amber-300">
+              {today.follow_ups_due_count ?? 0} due
+            </span>
+          </div>
+          {(today.follow_up_queue || []).length === 0 ? (
+            <p className="text-xs text-slate-500">No applications have crossed 7 days yet.</p>
+          ) : (
+            <div className="max-h-56 space-y-2 overflow-auto">
+              {(today.follow_up_queue || []).map((item: any) => (
+                <div
+                  key={item.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate font-semibold text-white">
+                      {item.company} — <span className="font-normal text-slate-300">{item.title}</span>
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      Applied: <span className="font-mono text-slate-200">{item.applied_date}</span> ({item.days_since_applied}d ago)
+                    </div>
+                  </div>
+                  {item.url && /^https?:\/\//i.test(String(item.url).trim()) && (
+                    <a
+                      href={String(item.url).trim()}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex shrink-0 items-center gap-1 text-sky-400 hover:underline"
+                    >
+                      Portal <ArrowUpRight className="h-3 w-3" />
+                    </a>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 

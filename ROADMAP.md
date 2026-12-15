@@ -15,15 +15,12 @@
 - **Discovery 3-Tab Split (`ui/src/tabs/DiscoveryTab.tsx`):** Split Discovery into **Open / Rest**, **Applied**, and **Discarded** sub-tabs with live counts and applied-state mutation protection.
 - **Dual-Slot Encrypted Credential Vault (`src/vault.py`):** AES-256-GCM + `scrypt` (`N=16384`) passphrase vault + macOS Keychain slot (`config/credentials.local.enc`, `chmod 600`) for portal logins & OAuth tokens, with Tab 5 lock/unlock/rotation and CLI `vault` controls.
 - **Standalone Google OAuth Desktop & REST Backend (`src/google_oauth.py`, `src/gdrive_client.py`):** `google_drive.backend: auto | cli | api` with PKCE `S256` localhost loopback OAuth, encrypted refresh tokens in vault, and direct Drive v3 + Sheets v4 REST support outside the Antigravity sandbox.
+- **Applied Date Tracking, Backfill & Follow-Up Queue (`src/state_db.py`, `src/pipeline.py`, `DashboardTab.tsx`, `DiscoveryTab.tsx`):** Persists `applied_date` (`YYYY-MM-DD`) cleanly across submissions and Tracker/Reports pulls, displays `Applications Submitted by Date` and `Follow-Up Due (≥ 7d)` on **Tab 0**, and filters/sorts by `Applied Date` inside **Tab 1 → Applied**.
 
 ---
 
 ## 2. Future Enhancements (Open)
 
-- **Applied Date Tracking, Filtering & Follow-Up Reminders:**
-  - **SQLite Schema & Pull Backfill (`src/state_db.py`, `src/pipeline.py`, `src/gdrive_client.py`):** Add `applied_date` (`YYYY-MM-DD`) column to `jobs`; stamp `today_date_str()` once when transitioning to `applied` (preserving initial submission date across later syncs) and backfill historical `applied_date` during `run_pull()` from `Job Application Tracker - 2026` (`Date` column) / `'Tracker Sync'`.
-  - **Discovery `Applied` Sub-Tab Filters & Sorting (`ui/src/tabs/DiscoveryTab.tsx`):** Show `Applied: <YYYY-MM-DD>` badge + age (`N days ago`), filter by **Applied Date** (`Today`, `Last 3 Days`, `Last 7 Days`, `7+ Days / Follow-Up Due`, or custom date), and sort by **Latest Applied** / **Oldest Applied**.
-  - **Follow-Up Cadence Cues:** Flag applied roles past a configurable threshold (e.g., 7–10 days with no response/status change) for recruiter follow-up.
 - **Web UI Per-Stage Model Dropdowns:** Allow changing `steps.<stage>.primary` directly in **Tab 5** without editing YAML.
 - **Live OpenRouter / Provider Balance Polling:** Fetch remaining credit balance from provider billing APIs where supported.
 - **Semantic Archive Search (`SQLite FTS5` / `sqlite-vec`):** Index 200+ past applications and interview prep notes inside `data/state.db` if the archive grows large.

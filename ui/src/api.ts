@@ -12,6 +12,8 @@ export interface JobRecord {
   discovery_date?: string;
   expiry_date?: string;
   days_to_expiry?: number | null;
+  applied_date?: string;
+  days_since_applied?: number | null;
   channel_category?: string;
   jd_text: string;
   verification_status: string;
