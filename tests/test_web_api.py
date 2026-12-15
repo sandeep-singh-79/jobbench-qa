@@ -249,7 +249,8 @@ def test_ego_lite_login_script_uses_list_task_spaces(tmp_path: Path, monkeypatch
     assert len(captured_scripts) == 1
     assert "listTaskSpaces()" in captured_scripts[0]
     assert "findTaskSpace" not in captured_scripts[0]
-    assert "waitForSelector('input'" in captured_scripts[0]
+    assert "waitForFunction(" in captured_scripts[0]
+    assert "cs.visibility !== 'hidden'" in captured_scripts[0]
     assert "form button" in captured_scripts[0]
 
 
