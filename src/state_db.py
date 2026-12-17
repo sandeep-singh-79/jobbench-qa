@@ -144,9 +144,10 @@ class StateDB:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=30000;")
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
 
@@ -235,6 +236,35 @@ class StateDB:
                     error_reason TEXT DEFAULT '',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS batch_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    stages TEXT NOT NULL,
+                    auto_revise INTEGER DEFAULT 1,
+                    audit_only INTEGER DEFAULT 0,
+                    auto_sync INTEGER DEFAULT 1,
+                    status TEXT NOT NULL,
+                    cancel_requested INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS batch_run_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    batch_id INTEGER NOT NULL REFERENCES batch_runs(id) ON DELETE CASCADE,
+                    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                    company TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    archetype TEXT DEFAULT '',
+                    state TEXT NOT NULL,
+                    stage_detail TEXT DEFAULT '',
+                    score REAL,
+                    passed INTEGER,
+                    synced INTEGER DEFAULT 0,
+                    error TEXT DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_batch_items_batch ON batch_run_items(batch_id);
                 """
             )
             job_cols = {
@@ -966,3 +996,130 @@ class StateDB:
             "channel_yield": channels,
             "channel_hierarchy": hierarchy,
         }
+
+    def create_batch_run(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        stages: str,
+        auto_revise: bool,
+        audit_only: bool,
+        auto_sync: bool,
+    ) -> dict[str, Any]:
+        """Persist a new Phase B batch run and its queued items."""
+        now = utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO batch_runs (
+                    stages, auto_revise, audit_only, auto_sync, status, cancel_requested, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'queued', 0, ?, ?)
+                """,
+                (stages, int(auto_revise), int(audit_only), int(auto_sync), now, now),
+            )
+            batch_id = int(cur.lastrowid)
+            for it in items:
+                conn.execute(
+                    """
+                    INSERT INTO batch_run_items (
+                        batch_id, job_id, company, title, archetype, state, stage_detail, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'queued', 'Waiting in sequential queue', ?)
+                    """,
+                    (
+                        batch_id,
+                        int(it["job_id"]),
+                        str(it.get("company", "")),
+                        str(it.get("title", "")),
+                        str(it.get("archetype", "")),
+                        now,
+                    ),
+                )
+        return self.get_batch_run(batch_id) or {}
+
+    def update_batch_run(self, batch_id: int, **fields: Any) -> None:
+        allowed = {"status", "cancel_requested"}
+        clean = {k: v for k, v in fields.items() if k in allowed}
+        if not clean:
+            return
+        clean["updated_at"] = utc_now_iso()
+        assignments = ", ".join(f"{k} = ?" for k in clean)
+        with self._connect() as conn:
+            conn.execute(f"UPDATE batch_runs SET {assignments} WHERE id = ?", [*clean.values(), batch_id])
+
+    def update_batch_run_item(self, batch_id: int, job_id: int, **fields: Any) -> None:
+        allowed = {"state", "stage_detail", "score", "passed", "synced", "error", "archetype"}
+        clean = {k: v for k, v in fields.items() if k in allowed}
+        if not clean:
+            return
+        clean["updated_at"] = utc_now_iso()
+        assignments = ", ".join(f"{k} = ?" for k in clean)
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE batch_run_items SET {assignments} WHERE batch_id = ? AND job_id = ?",
+                [*clean.values(), batch_id, job_id],
+            )
+            conn.execute("UPDATE batch_runs SET updated_at = ? WHERE id = ?", (clean["updated_at"], batch_id))
+
+    def mark_queued_items_halted(self, batch_id: int, reason: str) -> None:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE batch_run_items
+                SET state = 'halted', stage_detail = ?, updated_at = ?
+                WHERE batch_id = ? AND state = 'queued'
+                """,
+                (reason, now, batch_id),
+            )
+            conn.execute("UPDATE batch_runs SET updated_at = ? WHERE id = ?", (now, batch_id))
+
+    def request_batch_cancel(self, batch_id: int) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE batch_runs SET cancel_requested = 1, updated_at = ? WHERE id = ?",
+                (now, batch_id),
+            )
+        return self.get_batch_run(batch_id)
+
+    def _hydrate_batch(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+        batch = dict(row)
+        batch["auto_revise"] = bool(batch["auto_revise"])
+        batch["audit_only"] = bool(batch["audit_only"])
+        batch["auto_sync"] = bool(batch["auto_sync"])
+        batch["cancel_requested"] = bool(batch["cancel_requested"])
+        item_rows = conn.execute(
+            "SELECT * FROM batch_run_items WHERE batch_id = ? ORDER BY id ASC",
+            (batch["id"],),
+        ).fetchall()
+        items: list[dict[str, Any]] = []
+        for ir in item_rows:
+            d = dict(ir)
+            d["passed"] = None if d["passed"] is None else bool(d["passed"])
+            d["synced"] = bool(d["synced"])
+            items.append(d)
+        batch["items"] = items
+        return batch
+
+    def get_batch_run(self, batch_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM batch_runs WHERE id = ?", (batch_id,)).fetchone()
+            if not row:
+                return None
+            return self._hydrate_batch(conn, row)
+
+    def get_latest_batch_run(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM batch_runs ORDER BY id DESC LIMIT 1").fetchone()
+            if not row:
+                return None
+            return self._hydrate_batch(conn, row)
+
+    def get_active_batch_run(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM batch_runs WHERE status IN ('queued', 'running') ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if not row:
+                return None
+            return self._hydrate_batch(conn, row)

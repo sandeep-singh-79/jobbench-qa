@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, Circle, Loader2 } from "lucide-react";
-import { api, JobRecord, StepRunRecord } from "./api";
+import { api, BulkPhaseBPayload, JobRecord, StepRunRecord } from "./api";
+import { useBatchRunner } from "./hooks/useBatchRunner";
 import { DashboardTab } from "./tabs/DashboardTab";
 import { DiscoveryTab } from "./tabs/DiscoveryTab";
 import { CvStudioTab } from "./tabs/CvStudioTab";
@@ -68,6 +69,8 @@ export default function App() {
   const [activeStageMsg, setActiveStageMsg] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<string>("");
+  const [phaseBMode, setPhaseBMode] = useState<"single" | "batch">("single");
+  const [preselectedBatchIds, setPreselectedBatchIds] = useState<number[]>([]);
 
   const loadAll = useCallback(async () => {
     const [d, j, c, p, act] = await Promise.all([
@@ -90,6 +93,58 @@ export default function App() {
   useEffect(() => {
     loadAll().catch((e) => setToast(String(e)));
   }, [loadAll]);
+
+  const {
+    batchRun,
+    batchBusy,
+    batchError,
+    isBatchActive,
+    startBatch,
+    cancelBatch,
+  } = useBatchRunner(async (snap) => {
+    await loadAll();
+    if (selectedJobId !== null) {
+      api.getJobDetail(selectedJobId).then(setJobDetail).catch(() => {});
+    }
+    const passed = (snap.items || []).filter((it) => it.state === "passed").length;
+    setToast(`Batch #${snap.id} ${snap.status}: ${passed}/${snap.items.length} passed.`);
+  });
+
+  const handleStartBatch = async (payload: BulkPhaseBPayload) => {
+    try {
+      const snap = await startBatch(payload);
+      setToast(`Batch #${snap.id} started (${payload.job_ids.length} jobs).`);
+    } catch (err: any) {
+      setToast(`Error: ${err?.message || err}`);
+    }
+  };
+
+  const handleQueueBatchFromDiscovery = async (jobIds: number[], targetTab: number) => {
+    setBusy(true);
+    setToast("");
+    try {
+      const unapproved = jobIds.filter((id) => jobs.find((j) => j.id === id)?.status === "discovered");
+      for (const id of unapproved) {
+        await api.decision(id, "approve");
+      }
+      if (unapproved.length > 0) {
+        await loadAll();
+      }
+      setPreselectedBatchIds(jobIds);
+      setPhaseBMode("batch");
+      setActiveTab(targetTab);
+    } catch (err: any) {
+      setToast(`Error: ${err?.message || err}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleInspectBatchJob = (jobId: number, targetTab: number) => {
+    setSelectedJobId(jobId);
+    setPhaseBMode("single");
+    setActiveTab(targetTab);
+  };
 
   useEffect(() => {
     if (!busy) return;
@@ -219,6 +274,25 @@ export default function App() {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {isBatchActive && batchRun && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPhaseBMode("batch");
+                  setActiveTab(activeTab === 3 ? 3 : 2);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-950/70 px-3 py-1.5 text-xs text-sky-200 hover:bg-sky-900/70"
+              >
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+                Batch #{batchRun.id}:{" "}
+                {
+                  batchRun.items.filter((it) =>
+                    ["passed", "review_failed", "budget_stopped", "halted", "failed"].includes(it.state)
+                  ).length
+                }
+                /{batchRun.items.length}
+              </button>
+            )}
             {activeStageMsg && (
               <div className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-950/70 px-3 py-1.5 text-xs text-indigo-200">
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
@@ -440,8 +514,10 @@ export default function App() {
             }
             onSelectJob={(id, tab) => {
               setSelectedJobId(id);
+              setPhaseBMode("single");
               setActiveTab(tab);
             }}
+            onQueueBatchPhaseB={handleQueueBatchFromDiscovery}
           />
         )}
 
@@ -451,7 +527,18 @@ export default function App() {
             selectedJobId={selectedJobId}
             jobDetail={jobDetail}
             archetypes={config?.candidate?.archetypes || []}
+            budget={dashboard?.budget}
+            phaseBMode={phaseBMode}
+            onChangePhaseBMode={setPhaseBMode}
+            preselectedBatchIds={preselectedBatchIds}
+            batchRun={batchRun}
+            batchBusy={batchBusy}
+            batchError={batchError}
+            isBatchActive={isBatchActive}
+            onStartBatch={handleStartBatch}
+            onCancelBatch={cancelBatch}
             onSelectJobId={setSelectedJobId}
+            onInspectBatchJob={handleInspectBatchJob}
             busy={busy}
             onGenerate={(id, arch) =>
               runAction(
@@ -477,7 +564,19 @@ export default function App() {
             jobs={jobs}
             selectedJobId={selectedJobId}
             jobDetail={jobDetail}
+            archetypes={config?.candidate?.archetypes || []}
+            budget={dashboard?.budget}
+            phaseBMode={phaseBMode}
+            onChangePhaseBMode={setPhaseBMode}
+            preselectedBatchIds={preselectedBatchIds}
+            batchRun={batchRun}
+            batchBusy={batchBusy}
+            batchError={batchError}
+            isBatchActive={isBatchActive}
+            onStartBatch={handleStartBatch}
+            onCancelBatch={cancelBatch}
             onSelectJobId={setSelectedJobId}
+            onInspectBatchJob={handleInspectBatchJob}
             busy={busy}
             onFetchDriveDocs={(id) =>
               runAction(

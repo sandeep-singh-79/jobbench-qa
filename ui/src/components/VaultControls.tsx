@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { Lock, Unlock } from "lucide-react";
+import { StatusBadge } from "./StatusBadge";
 
 export interface VaultStatus {
   initialized: boolean;
@@ -15,17 +16,10 @@ export interface VaultStatus {
 }
 
 export const VaultStatusBadge: React.FC<{ vaultStatus: VaultStatus }> = ({ vaultStatus }) => (
-  <span
-    className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
-      vaultStatus.locked
-        ? "bg-rose-950 text-rose-300"
-        : vaultStatus.unlocked
-          ? "bg-emerald-950 text-emerald-300"
-          : "bg-amber-950 text-amber-300"
-    }`}
-  >
-    {vaultStatus.locked ? "LOCKED" : vaultStatus.unlocked ? "ENCRYPTED & UNLOCKED" : "UNINITIALIZED"}
-  </span>
+  <StatusBadge
+    tone={vaultStatus.locked ? "danger" : vaultStatus.unlocked ? "success" : "warning"}
+    label={vaultStatus.locked ? "LOCKED" : vaultStatus.unlocked ? "ENCRYPTED & UNLOCKED" : "UNINITIALIZED"}
+  />
 );
 
 interface VaultControlPanelProps {

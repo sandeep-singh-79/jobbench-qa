@@ -46,6 +46,16 @@ class ReviewRequest(BaseModel):
     audit_only: bool = False
 
 
+class BulkPhaseBRequest(BaseModel):
+    job_ids: list[int] = Field(min_length=1, max_length=10)
+    stages: Literal["generate_and_review", "generate_only", "review_only"] = "generate_and_review"
+    auto_revise: bool = True
+    audit_only: bool = False
+    auto_sync: bool = True
+    archetype_overrides: dict[int, str] = Field(default_factory=dict)
+    force_regenerate: bool = False
+
+
 class ConfigUpdateRequest(BaseModel):
     dry_run: bool | None = None
     review_threshold: float | None = Field(default=None, ge=1.0, le=10.0)

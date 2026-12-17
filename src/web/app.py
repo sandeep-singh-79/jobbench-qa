@@ -47,6 +47,8 @@ from src.pipeline import (
     RuntimeContext,
     build_runtime,
     compute_daily_lookback_hours,
+    execute_phase_b_for_job,
+    run_bulk_phase_b,
     run_daily_scan,
     run_discover,
     run_discover_batch,
@@ -71,6 +73,7 @@ from src.vault import (
 )
 from src.web.schemas import (
     BatchDiscoverRequest,
+    BulkPhaseBRequest,
     ConfigUpdateRequest,
     DailyScanRequest,
     DecisionRequest,
@@ -489,16 +492,73 @@ def create_app(
             )
             jid = int(disc["job_id"])
             ctx.db.update_job_fields(jid, status="approved")
-            gen = run_generate(job_id=jid, cfg=ctx.cfg, db=ctx.db, router=ctx.router, drive=ctx.drive)
-            rev = run_review(job_id=jid, cfg=ctx.cfg, db=ctx.db, router=ctx.router, auto_revise=True, drive=ctx.drive)
-            sync_res = rev.get("auto_sync")
-            if rev["passed"] and sync_res is None:
-                sync_res = run_sync(job_id=jid, cfg=ctx.cfg, db=ctx.db, drive=ctx.drive)
-            return {"discover": disc, "generate": gen, "review": rev, "sync": sync_res}
+            phase_b = execute_phase_b_for_job(
+                job_id=jid,
+                cfg=ctx.cfg,
+                db=ctx.db,
+                router=ctx.router,
+                drive=ctx.drive,
+                stages="generate_and_review",
+                auto_revise=True,
+                audit_only=False,
+                auto_sync=True,
+                force_regenerate=True,
+            )
+            return {
+                "discover": disc,
+                "generate": phase_b["generate"],
+                "review": phase_b["review"],
+                "sync": phase_b["sync"],
+            }
         except BudgetExceededError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/pipeline/bulk-phase-b", status_code=202)
+    def api_start_bulk_phase_b(req: BulkPhaseBRequest) -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            return run_bulk_phase_b(
+                job_ids=req.job_ids,
+                cfg=ctx.cfg,
+                db_path=db_path_override or ctx.db.db_path,
+                config_path=config_path,
+                env_path=env_path_override,
+                stages=req.stages,
+                auto_revise=req.auto_revise,
+                audit_only=req.audit_only,
+                auto_sync=req.auto_sync,
+                archetype_overrides=req.archetype_overrides,
+                force_regenerate=req.force_regenerate,
+                dry_run=dry_run or ctx.cfg.app.dry_run,
+            )
+        except BudgetExceededError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/pipeline/bulk-phase-b/latest")
+    def api_get_latest_bulk_phase_b() -> dict[str, Any]:
+        ctx = get_ctx()
+        batch = ctx.db.get_latest_batch_run()
+        return batch if batch is not None else {"id": None, "status": "idle", "items": []}
+
+    @app.get("/api/pipeline/bulk-phase-b/{batch_id}")
+    def api_get_bulk_phase_b(batch_id: int) -> dict[str, Any]:
+        ctx = get_ctx()
+        batch = ctx.db.get_batch_run(batch_id)
+        if not batch:
+            raise HTTPException(status_code=404, detail=f"Batch run {batch_id} not found.")
+        return batch
+
+    @app.post("/api/pipeline/bulk-phase-b/{batch_id}/cancel")
+    def api_cancel_bulk_phase_b(batch_id: int) -> dict[str, Any]:
+        ctx = get_ctx()
+        batch = ctx.db.request_batch_cancel(batch_id)
+        if not batch:
+            raise HTTPException(status_code=404, detail=f"Batch run {batch_id} not found.")
+        return batch
 
     @app.get("/api/config")
     def api_get_config() -> dict[str, Any]:

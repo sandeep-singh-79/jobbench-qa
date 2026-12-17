@@ -61,6 +61,63 @@ export interface StepRunRecord {
   title: string | null;
 }
 
+export interface BatchRunItem {
+  id: number;
+  batch_id: number;
+  job_id: number;
+  company: string;
+  title: string;
+  archetype: string;
+  state: "queued" | "generating" | "reviewing" | "syncing" | "passed" | "review_failed" | "budget_stopped" | "halted" | "failed";
+  stage_detail: string;
+  score: number | null;
+  passed: boolean | null;
+  synced: boolean;
+  error: string;
+  updated_at: string;
+}
+
+export interface BatchRunSnapshot {
+  id: number | null;
+  stages?: "generate_and_review" | "generate_only" | "review_only";
+  auto_revise?: boolean;
+  audit_only?: boolean;
+  auto_sync?: boolean;
+  status: "idle" | "queued" | "running" | "completed" | "cancelled" | "halted_budget" | "failed";
+  cancel_requested?: boolean;
+  created_at?: string;
+  updated_at?: string;
+  items: BatchRunItem[];
+}
+
+export interface BulkPhaseBPayload {
+  job_ids: number[];
+  stages: "generate_and_review" | "generate_only" | "review_only";
+  auto_revise: boolean;
+  audit_only: boolean;
+  auto_sync: boolean;
+  archetype_overrides?: Record<number, string>;
+  force_regenerate?: boolean;
+}
+
+export async function pollUntil<T>(
+  fn: () => Promise<T>,
+  isDone: (result: T) => boolean,
+  opts: { intervalMs?: number; maxAttempts?: number; signal?: AbortSignal; onTick?: (result: T) => void } = {}
+): Promise<T | null> {
+  const intervalMs = opts.intervalMs ?? 2000;
+  const maxAttempts = opts.maxAttempts ?? 300;
+  for (let i = 0; i < maxAttempts; i++) {
+    if (opts.signal?.aborted) return null;
+    await new Promise((r) => setTimeout(r, intervalMs));
+    if (opts.signal?.aborted) return null;
+    const res = await fn();
+    opts.onTick?.(res);
+    if (isDone(res)) return res;
+  }
+  return null;
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     headers: { "Content-Type": "application/json" },
@@ -105,6 +162,12 @@ export const api = {
   fetchJobJd: (id: number) => req<any>(`/api/jobs/${id}/fetch-jd`, { method: "POST" }),
   runFull: (payload: Record<string, unknown>) =>
     req<any>("/api/pipeline/run-full", { method: "POST", body: JSON.stringify(payload) }),
+  startBulkPhaseB: (payload: BulkPhaseBPayload) =>
+    req<BatchRunSnapshot>("/api/pipeline/bulk-phase-b", { method: "POST", body: JSON.stringify(payload) }),
+  getBulkPhaseB: (batchId: number) => req<BatchRunSnapshot>(`/api/pipeline/bulk-phase-b/${batchId}`),
+  getLatestBulkPhaseB: () => req<BatchRunSnapshot>("/api/pipeline/bulk-phase-b/latest"),
+  cancelBulkPhaseB: (batchId: number) =>
+    req<BatchRunSnapshot>(`/api/pipeline/bulk-phase-b/${batchId}/cancel`, { method: "POST" }),
   decision: (id: number, action: "approve" | "hold" | "discard" | "mark_applied") =>
     req<any>(`/api/jobs/${id}/decision`, { method: "POST", body: JSON.stringify({ action }) }),
   generate: (id: number, archetype?: string) =>

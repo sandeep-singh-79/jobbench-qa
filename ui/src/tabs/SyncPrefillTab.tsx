@@ -1,7 +1,8 @@
 import React from "react";
 import { CloudUpload, ExternalLink, MousePointerClick } from "lucide-react";
 import { JobRecord } from "../api";
-import { JobAutocomplete } from "../components/JobAutocomplete";
+import { DriveLinksStrip } from "../components/DriveLinksStrip";
+import { JobActionBar } from "../components/JobActionBar";
 
 interface Props {
   jobs: JobRecord[];
@@ -28,38 +29,34 @@ export const SyncPrefillTab: React.FC<Props> = ({
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-slate-900/60 p-4">
-        <JobAutocomplete
-          jobs={jobs}
-          selectedJobId={selectedJobId}
-          onSelectJobId={onSelectJobId}
-          placeholder="Search ready job by company, title, #ID, or status..."
-        />
-
-        <div className="flex flex-wrap gap-2">
-          <button
-            onClick={() => selectedJobId && onSync(selectedJobId)}
-            disabled={busy || !selectedJobId}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
-          >
-            <CloudUpload className="h-3.5 w-3.5" /> Sync Drive & Sheets
-          </button>
-          <button
-            onClick={() => selectedJobId && onPrefill(selectedJobId)}
-            disabled={busy || !selectedJobId}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-purple-600 px-3 py-2 text-xs font-semibold text-white hover:bg-purple-500 disabled:opacity-50"
-          >
-            <MousePointerClick className="h-3.5 w-3.5" /> Launch ego-lite Prefill (Pause Before Submit)
-          </button>
-          <button
-            onClick={() => selectedJobId && onMarkApplied(selectedJobId)}
-            disabled={busy || !selectedJobId}
-            className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
-          >
-            Confirm Submitted (Mark Applied)
-          </button>
-        </div>
-      </div>
+      <JobActionBar
+        jobs={jobs}
+        selectedJobId={selectedJobId}
+        onSelectJobId={onSelectJobId}
+        placeholder="Search ready job by company, title, #ID, or status..."
+      >
+        <button
+          onClick={() => selectedJobId && onSync(selectedJobId)}
+          disabled={busy || !selectedJobId}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+        >
+          <CloudUpload className="h-3.5 w-3.5" /> Sync Drive & Sheets
+        </button>
+        <button
+          onClick={() => selectedJobId && onPrefill(selectedJobId)}
+          disabled={busy || !selectedJobId}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-purple-600 px-3 py-2 text-xs font-semibold text-white hover:bg-purple-500 disabled:opacity-50"
+        >
+          <MousePointerClick className="h-3.5 w-3.5" /> Launch ego-lite Prefill (Pause Before Submit)
+        </button>
+        <button
+          onClick={() => selectedJobId && onMarkApplied(selectedJobId)}
+          disabled={busy || !selectedJobId}
+          className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+        >
+          Confirm Submitted (Mark Applied)
+        </button>
+      </JobActionBar>
 
       {current && (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -71,9 +68,7 @@ export const SyncPrefillTab: React.FC<Props> = ({
             <div>
               Drive Folder (<code>job_applications/</code>):{" "}
               {current.drive_folder_url ? (
-                <a href={current.drive_folder_url} target="_blank" rel="noreferrer" className="text-sky-400 underline">
-                  {current.drive_folder_url} <ExternalLink className="inline h-3 w-3" />
-                </a>
+                <DriveLinksStrip job={current} compact />
               ) : (
                 "Pending sync (auto-runs on >= 7.0 pass)"
               )}

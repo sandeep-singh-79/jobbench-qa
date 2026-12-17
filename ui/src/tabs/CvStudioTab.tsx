@@ -1,14 +1,28 @@
 import React, { useState } from "react";
-import { ExternalLink, FileCheck2, FileText, RefreshCw } from "lucide-react";
-import { JobRecord } from "../api";
-import { JobAutocomplete } from "../components/JobAutocomplete";
+import { FileCheck2, FileText, RefreshCw } from "lucide-react";
+import { BatchRunSnapshot, BulkPhaseBPayload, JobRecord } from "../api";
+import { BatchPhaseBPanel } from "../components/BatchPhaseBPanel";
+import { DriveLinksStrip } from "../components/DriveLinksStrip";
+import { JobActionBar } from "../components/JobActionBar";
+import { SegmentedToggle } from "../components/SegmentedToggle";
 
 interface Props {
   jobs: JobRecord[];
   selectedJobId: number | null;
   jobDetail: any;
   archetypes: string[];
+  budget?: any;
+  phaseBMode: "single" | "batch";
+  onChangePhaseBMode: (mode: "single" | "batch") => void;
+  preselectedBatchIds: number[];
+  batchRun: BatchRunSnapshot | null;
+  batchBusy: boolean;
+  batchError: string;
+  isBatchActive: boolean;
+  onStartBatch: (payload: BulkPhaseBPayload) => Promise<void>;
+  onCancelBatch: () => Promise<void>;
   onSelectJobId: (id: number) => void;
+  onInspectBatchJob: (id: number, targetTab: number) => void;
   onGenerate: (id: number, archetype?: string) => Promise<void>;
   busy: boolean;
 }
@@ -18,25 +32,76 @@ export const CvStudioTab: React.FC<Props> = ({
   selectedJobId,
   jobDetail,
   archetypes,
+  budget,
+  phaseBMode,
+  onChangePhaseBMode,
+  preselectedBatchIds,
+  batchRun,
+  batchBusy,
+  batchError,
+  isBatchActive,
+  onStartBatch,
+  onCancelBatch,
   onSelectJobId,
+  onInspectBatchJob,
   onGenerate,
   busy,
 }) => {
   const [archetype, setArchetype] = useState("");
   const currentJob: JobRecord | undefined = jobDetail?.job || jobs.find((j) => j.id === selectedJobId);
   const lint = jobDetail?.lint;
+  const eligibleCount = jobs.filter((j) =>
+    ["approved", "drafted", "review_failed", "ready_to_sync"].includes(j.status)
+  ).length;
+
+  const modeToggle = (
+    <SegmentedToggle
+      options={[
+        { value: "single", label: "Single Job" },
+        { value: "batch", label: "Batch Queue", badge: eligibleCount },
+      ]}
+      value={phaseBMode}
+      onChange={onChangePhaseBMode}
+    />
+  );
+
+  if (phaseBMode === "batch") {
+    return (
+      <div className="space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+          {modeToggle}
+          <span className="text-xs text-slate-400">
+            Bulk Phase B1 + B2 across approved jobs (sequential &amp; budget-guarded)
+          </span>
+        </div>
+        <BatchPhaseBPanel
+          jobs={jobs}
+          archetypes={archetypes}
+          budget={budget}
+          defaultStages="generate_and_review"
+          preselectedJobIds={preselectedBatchIds}
+          batchRun={batchRun}
+          batchBusy={batchBusy}
+          batchError={batchError}
+          isBatchActive={isBatchActive}
+          onStartBatch={onStartBatch}
+          onCancelBatch={onCancelBatch}
+          onInspectJob={onInspectBatchJob}
+          defaultInspectTab={2}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-slate-900/60 p-4">
-        <div className="flex flex-wrap flex-1 items-center gap-3">
-          <JobAutocomplete
-            jobs={jobs}
-            selectedJobId={selectedJobId}
-            onSelectJobId={onSelectJobId}
-            placeholder="Search job by company, title, #ID, or status..."
-          />
-
+      <JobActionBar
+        jobs={jobs}
+        selectedJobId={selectedJobId}
+        onSelectJobId={onSelectJobId}
+        placeholder="Search job by company, title, #ID, or status..."
+        modeToggle={modeToggle}
+        leftExtra={
           <select
             value={archetype || currentJob?.archetype || ""}
             onChange={(e) => setArchetype(e.target.value)}
@@ -48,8 +113,8 @@ export const CvStudioTab: React.FC<Props> = ({
               </option>
             ))}
           </select>
-        </div>
-
+        }
+      >
         <button
           onClick={() => selectedJobId && onGenerate(selectedJobId, archetype || currentJob?.archetype)}
           disabled={busy || !selectedJobId}
@@ -57,28 +122,9 @@ export const CvStudioTab: React.FC<Props> = ({
         >
           <RefreshCw className="h-3.5 w-3.5" /> Generate / Regenerate (Staging + Drive)
         </button>
-      </div>
+      </JobActionBar>
 
-      {currentJob?.drive_folder_url && (
-        <div className="rounded-xl border border-sky-800/50 bg-sky-950/30 p-3 text-xs text-sky-200 flex flex-wrap items-center gap-4">
-          <span>
-            Drive Folder:{" "}
-            <a href={currentJob.drive_folder_url} target="_blank" rel="noreferrer" className="underline font-medium">
-              job_applications folder <ExternalLink className="inline h-3 w-3" />
-            </a>
-          </span>
-          {currentJob.drive_cv_url && (
-            <a href={currentJob.drive_cv_url} target="_blank" rel="noreferrer" className="underline">
-              CV on Drive <ExternalLink className="inline h-3 w-3" />
-            </a>
-          )}
-          {currentJob.drive_cl_url && (
-            <a href={currentJob.drive_cl_url} target="_blank" rel="noreferrer" className="underline">
-              Cover Letter on Drive <ExternalLink className="inline h-3 w-3" />
-            </a>
-          )}
-        </div>
-      )}
+      <DriveLinksStrip job={currentJob} />
 
       {lint && (
         <div

@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Cpu, Globe, KeyRound, Loader2, LogIn, Plus, Save, Shield, Trash2 } from "lucide-react";
+import { pollUntil } from "../api";
+import { SegmentedToggle } from "../components/SegmentedToggle";
 import { VaultControlPanel, VaultStatusBadge } from "../components/VaultControls";
 
 interface Props {
@@ -498,21 +500,16 @@ export const ConfigTab: React.FC<Props> = ({
 
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-slate-400">Backend Mode:</span>
-          {(["auto", "api", "cli"] as const).map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              disabled={busy}
-              onClick={() => onSetGoogleBackend(mode)}
-              className={`rounded-lg border px-3 py-1.5 font-mono text-[11px] font-semibold ${
-                googleOAuth.configured_backend === mode
-                  ? "border-emerald-500/60 bg-emerald-600/20 text-emerald-200"
-                  : "border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800"
-              }`}
-            >
-              {mode}
-            </button>
-          ))}
+          <SegmentedToggle
+            options={[
+              { value: "auto", label: "auto" },
+              { value: "api", label: "api" },
+              { value: "cli", label: "cli" },
+            ]}
+            value={googleOAuth.configured_backend as "auto" | "api" | "cli"}
+            onChange={onSetGoogleBackend}
+            disabled={busy}
+          />
           <span className="text-[11px] text-slate-500">
             (auto = CLI if on PATH, else encrypted OAuth REST API)
           </span>
@@ -594,23 +591,22 @@ export const ConfigTab: React.FC<Props> = ({
                 if (res?.auth_url) {
                   window.open(res.auth_url, "_blank", "noopener,noreferrer");
                   setGoogleFlowMsg("Waiting for Google sign-in callback on 127.0.0.1...");
-                  let done = false;
-                  for (let i = 0; i < 60; i++) {
-                    await new Promise((r) => setTimeout(r, 2000));
-                    const st = await fetch("/api/google-oauth/status").then((r) => r.json());
-                    const gs = st?.google_oauth_status;
-                    if (gs && !gs.flow_pending) {
-                      done = true;
-                      if (gs.flow_error) {
-                        setGoogleFlowMsg(`OAuth error: ${gs.flow_error}`);
-                      } else if (gs.connected) {
-                        setGoogleFlowMsg(`Connected ${gs.email || "Google account"} (encrypted in vault).`);
-                      }
-                      await onRefreshConfig();
-                      break;
+                  const st = await pollUntil(
+                    () => fetch("/api/google-oauth/status").then((r) => r.json()),
+                    (data) => Boolean(data?.google_oauth_status && !data.google_oauth_status.flow_pending),
+                    { intervalMs: 2000, maxAttempts: 60 }
+                  );
+                  const gs = st?.google_oauth_status;
+                  if (gs && !gs.flow_pending) {
+                    if (gs.flow_error) {
+                      setGoogleFlowMsg(`OAuth error: ${gs.flow_error}`);
+                    } else if (gs.connected) {
+                      setGoogleFlowMsg(`Connected ${gs.email || "Google account"} (encrypted in vault).`);
                     }
+                    await onRefreshConfig();
+                  } else {
+                    setGoogleFlowMsg("Timed out waiting for callback; retry or run CLI google-auth.");
                   }
-                  if (!done) setGoogleFlowMsg("Timed out waiting for callback; retry or run CLI google-auth.");
                 }
               } catch (err: any) {
                 setGoogleFlowMsg(err?.message || "Failed to start OAuth.");

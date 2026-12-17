@@ -17,6 +17,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { JobRecord } from "../api";
+import { SegmentedToggle } from "../components/SegmentedToggle";
 
 interface Props {
   jobs: JobRecord[];
@@ -36,6 +37,7 @@ interface Props {
   onDecision: (id: number, action: "approve" | "hold" | "discard") => Promise<void>;
   onFetchJd: (id: number) => Promise<void>;
   onSelectJob: (id: number, tab: number) => void;
+  onQueueBatchPhaseB?: (jobIds: number[], targetTab: number) => Promise<void>;
   busy: boolean;
 }
 
@@ -54,6 +56,7 @@ export const DiscoveryTab: React.FC<Props> = ({
   onDecision,
   onFetchJd,
   onSelectJob,
+  onQueueBatchPhaseB,
   busy,
 }) => {
   const [ingestMode, setIngestMode] = useState<"batch" | "single">("batch");
@@ -81,6 +84,13 @@ export const DiscoveryTab: React.FC<Props> = ({
     "priority" | "latest_discovered" | "earliest_expiry" | "highest_fit" | "latest_applied" | "oldest_applied"
   >("priority");
   const [searchQuery, setSearchQuery] = useState("");
+  const [selectedBatchIds, setSelectedBatchIds] = useState<number[]>([]);
+
+  const toggleBatchId = (id: number) => {
+    setSelectedBatchIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : prev.length < 10 ? [...prev, id] : prev
+    );
+  };
 
   useEffect(() => {
     if (!preset) return;
@@ -415,26 +425,14 @@ export const DiscoveryTab: React.FC<Props> = ({
               </>
             )}
           </h3>
-          <div className="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-xs">
-            <button
-              type="button"
-              onClick={() => setIngestMode("batch")}
-              className={`rounded-md px-3 py-1 font-medium ${
-                ingestMode === "batch" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white"
-              }`}
-            >
-              Batch Gemini Paste
-            </button>
-            <button
-              type="button"
-              onClick={() => setIngestMode("single")}
-              className={`rounded-md px-3 py-1 font-medium ${
-                ingestMode === "single" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white"
-              }`}
-            >
-              Single JD / URL
-            </button>
-          </div>
+          <SegmentedToggle
+            options={[
+              { value: "batch", label: "Batch Gemini Paste" },
+              { value: "single", label: "Single JD / URL" },
+            ]}
+            value={ingestMode}
+            onChange={setIngestMode}
+          />
         </div>
 
         {ingestMode === "batch" ? (
@@ -749,16 +747,96 @@ export const DiscoveryTab: React.FC<Props> = ({
           </div>
         )}
 
+        {bucketTab === "open" && onQueueBatchPhaseB && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-800/50 bg-indigo-950/25 px-4 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="rounded bg-indigo-600/30 px-2 py-0.5 font-semibold text-indigo-200">
+                {selectedBatchIds.length} selected (max 10)
+              </span>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  setSelectedBatchIds(
+                    filteredJobs
+                      .filter((j) => ["approved", "drafted", "review_failed", "ready_to_sync"].includes(j.status))
+                      .slice(0, 10)
+                      .map((j) => j.id)
+                  )
+                }
+                className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+              >
+                Select All Approved (
+                {
+                  filteredJobs.filter((j) =>
+                    ["approved", "drafted", "review_failed", "ready_to_sync"].includes(j.status)
+                  ).length
+                }
+                )
+              </button>
+              {selectedBatchIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedBatchIds([])}
+                  className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-400 hover:bg-slate-800"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+            {selectedBatchIds.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    const ids = [...selectedBatchIds];
+                    setSelectedBatchIds([]);
+                    await onQueueBatchPhaseB(ids, 3);
+                  }}
+                  className="rounded-lg border border-sky-700/70 bg-sky-950/70 px-3 py-1.5 font-semibold text-sky-200 hover:bg-sky-900/70 disabled:opacity-50"
+                >
+                  Batch Red-Team Gate ({selectedBatchIds.length})
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    const ids = [...selectedBatchIds];
+                    setSelectedBatchIds([]);
+                    await onQueueBatchPhaseB(ids, 2);
+                  }}
+                  className="rounded-lg bg-indigo-600 px-3.5 py-1.5 font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                >
+                  {selectedBatchIds.some((id) => jobs.find((j) => j.id === id)?.status === "discovered")
+                    ? `Approve & Queue Phase B (${selectedBatchIds.length}) →`
+                    : `Configure Batch B1 + B2 (${selectedBatchIds.length}) →`}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {filteredJobs.map((job) => {
           const isOpen = Boolean(expandedJobs[job.id]);
           const hasPortalUrl = isSafeHttpUrl(job.url);
           const fitEntries = Object.entries(job.fit_breakdown || {});
           const dte = typeof job.days_to_expiry === "number" ? job.days_to_expiry : null;
+          const isSelectedForBatch = selectedBatchIds.includes(job.id);
           return (
             <div key={job.id} className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
+                    {bucketTab === "open" && onQueueBatchPhaseB && (
+                      <input
+                        type="checkbox"
+                        checked={isSelectedForBatch}
+                        onChange={() => toggleBatchId(job.id)}
+                        title="Select for Batch Phase B1 + B2"
+                        className="accent-indigo-500"
+                      />
+                    )}
                     <button
                       type="button"
                       onClick={() => toggleExpanded(job.id)}

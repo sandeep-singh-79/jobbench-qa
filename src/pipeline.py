@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
 
@@ -32,7 +34,7 @@ from src.docx_engine import (
     sanitize_slug,
 )
 from src.gdrive_client import GoogleDriveClient
-from src.llm_router import LLMRouter, parse_llm_json
+from src.llm_router import BudgetExceededError, LLMRouter, parse_llm_json
 from src.permissions import assert_permitted
 from src.scrapers.base import (
     ScrapedJob,
@@ -47,6 +49,8 @@ from src.state_db import StateDB, _extract_date_iso, make_dedup_key, today_date_
 from src.telemetry_logger import get_subtask_logger
 
 PHASE_B_ELIGIBLE_STATUSES = frozenset({"approved", "drafted", "review_failed", "ready_to_sync"})
+_BATCH_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="job-ops-batch")
+_BATCH_FUTURES: dict[int, Future[None]] = {}
 
 
 @dataclass
@@ -1536,3 +1540,287 @@ def run_pull(
         "master_prompt_cached": master_prompt_ok,
         "master_cv_path": master_cv_path,
     }
+
+
+def assess_phase_b_readiness(job: dict[str, Any]) -> dict[str, Any]:
+    """Classify a job's pre-flight readiness for Batch Phase B1 + B2."""
+    status = str(job.get("status") or "discovered")
+    if status not in PHASE_B_ELIGIBLE_STATUSES:
+        return {"readiness": "ineligible", "reason": f"Status '{status}' requires approval first."}
+
+    has_docs = bool(str(job.get("cv_path") or "").strip() and str(job.get("cover_letter_path") or "").strip())
+    if status in ("ready_to_sync", "synced", "prefilled_awaiting_submit") and has_docs:
+        return {"readiness": "already_passed", "reason": "Staged CV & Cover Letter already passed."}
+
+    ver = str(job.get("verification_status") or "").lower()
+    jd = str(job.get("jd_text") or "").strip()
+    if "login-gated" in ver or "unverified" in ver or len(jd) < 80:
+        return {"readiness": "thin_jd", "reason": "Thin or login-gated JD; fetch full JD before generating."}
+
+    return {"readiness": "ready", "reason": "Approved with full JD."}
+
+
+def execute_phase_b_for_job(
+    *,
+    job_id: int,
+    cfg: AppConfig,
+    db: StateDB,
+    router: LLMRouter,
+    drive: GoogleDriveClient | None,
+    stages: Literal["generate_only", "review_only", "generate_and_review"] = "generate_and_review",
+    auto_revise: bool = True,
+    audit_only: bool = False,
+    auto_sync: bool = True,
+    force_regenerate: bool = False,
+    on_stage: Callable[[str, str], None] | None = None,
+) -> dict[str, Any]:
+    """Shared Phase B1 -> B2 -> C1 executor reused by single-job run-full and bulk Phase B."""
+    job = db.get_job(job_id)
+    if not job:
+        raise ValueError(f"Job {job_id} not found")
+
+    gen_res: dict[str, Any] | None = None
+    rev_res: dict[str, Any] | None = None
+    sync_res: dict[str, Any] | None = None
+
+    if stages in ("generate_only", "generate_and_review"):
+        already_staged = (
+            not force_regenerate
+            and str(job.get("status") or "") == "ready_to_sync"
+            and bool(str(job.get("cv_path") or "").strip() and str(job.get("cover_letter_path") or "").strip())
+        )
+        if not already_staged:
+            if on_stage:
+                on_stage("generating", "Phase B1: Tailoring CV & Cover Letter .docx...")
+            gen_res = run_generate(job_id=job_id, cfg=cfg, db=db, router=router, drive=drive)
+
+    if stages in ("review_only", "generate_and_review"):
+        if on_stage:
+            on_stage("reviewing", "Phase B2: Running Recruiter Red-Team Gate...")
+        rev_res = run_review(
+            job_id=job_id,
+            cfg=cfg,
+            db=db,
+            router=router,
+            auto_revise=auto_revise,
+            drive=drive,
+            audit_only=audit_only,
+        )
+        sync_res = rev_res.get("auto_sync")
+        if rev_res.get("passed") and auto_sync and not audit_only and sync_res is None and drive is not None:
+            if on_stage:
+                on_stage("syncing", "Phase C1: Syncing passed docs to Drive & Sheets...")
+            sync_res = run_sync(job_id=job_id, cfg=cfg, db=db, drive=drive)
+
+    return {
+        "job_id": job_id,
+        "generate": gen_res,
+        "review": rev_res,
+        "sync": sync_res,
+        "score": rev_res.get("final_score") if rev_res else None,
+        "passed": rev_res.get("passed") if rev_res else None,
+        "synced": bool(sync_res and (sync_res.get("synced", True) if isinstance(sync_res, dict) else True)),
+    }
+
+
+def _run_batch_worker(
+    *,
+    batch_id: int,
+    job_ids: list[int],
+    cfg: AppConfig,
+    db_path: Path,
+    config_path: Path | None,
+    env_path: Path | None,
+    stages: Literal["generate_only", "review_only", "generate_and_review"],
+    auto_revise: bool,
+    audit_only: bool,
+    auto_sync: bool,
+    force_regenerate: bool,
+    dry_run: bool,
+) -> None:
+    if config_path is not None:
+        ctx = build_runtime(
+            config_path=config_path,
+            dry_run=dry_run,
+            db_path_override=db_path,
+            env_path_override=env_path,
+        )
+        run_cfg, db, router, drive = ctx.cfg, ctx.db, ctx.router, ctx.drive
+    else:
+        run_cfg = cfg
+        db = StateDB(db_path)
+        router = LLMRouter(run_cfg, db=db, dry_run=dry_run, env_path=env_path)
+        drive = GoogleDriveClient(run_cfg, dry_run=dry_run, env_path=env_path)
+
+    db.update_batch_run(batch_id, status="running")
+    halted_status: str | None = None
+
+    for jid in job_ids:
+        snapshot = db.get_batch_run(batch_id) or {}
+        if snapshot.get("cancel_requested"):
+            db.mark_queued_items_halted(batch_id, "Cancelled before starting")
+            halted_status = "cancelled"
+            break
+
+        budget = db.get_budget_status(run_cfg.budget)
+        if budget.get("hard_stop_reached"):
+            db.mark_queued_items_halted(batch_id, "Halted: budget hard cap reached")
+            halted_status = "halted_budget"
+            break
+
+        try:
+            res = execute_phase_b_for_job(
+                job_id=jid,
+                cfg=run_cfg,
+                db=db,
+                router=router,
+                drive=drive,
+                stages=stages,
+                auto_revise=auto_revise,
+                audit_only=audit_only,
+                auto_sync=auto_sync,
+                force_regenerate=force_regenerate,
+                on_stage=lambda st, detail, _jid=jid: db.update_batch_run_item(
+                    batch_id, _jid, state=st, stage_detail=detail
+                ),
+            )
+            if stages == "generate_only":
+                db.update_batch_run_item(
+                    batch_id,
+                    jid,
+                    state="passed",
+                    stage_detail="Generated staged CV & Cover Letter",
+                    passed=1,
+                    synced=0,
+                )
+            else:
+                passed = bool(res.get("passed"))
+                score = res.get("score")
+                db.update_batch_run_item(
+                    batch_id,
+                    jid,
+                    state="passed" if passed else "review_failed",
+                    stage_detail=(
+                        f"Passed ({score}/10){' • Synced' if res.get('synced') else ''}"
+                        if passed
+                        else f"Below gate ({score}/10) — review in Tab 3"
+                    ),
+                    score=score,
+                    passed=1 if passed else 0,
+                    synced=1 if res.get("synced") else 0,
+                )
+        except BudgetExceededError as exc:
+            db.update_batch_run_item(
+                batch_id,
+                jid,
+                state="budget_stopped",
+                stage_detail="Stopped by budget cap",
+                error=str(exc),
+            )
+            db.mark_queued_items_halted(batch_id, "Halted: budget cap reached")
+            halted_status = "halted_budget"
+            break
+        except (RuntimeError, ValueError, OSError, FileNotFoundError) as exc:
+            db.update_batch_run_item(
+                batch_id,
+                jid,
+                state="failed",
+                stage_detail="Failed during Phase B",
+                error=str(exc)[:400],
+            )
+
+    final_snapshot = db.get_batch_run(batch_id) or {}
+    if halted_status:
+        db.update_batch_run(batch_id, status=halted_status)
+    elif final_snapshot.get("cancel_requested"):
+        db.mark_queued_items_halted(batch_id, "Cancelled after current job")
+        db.update_batch_run(batch_id, status="cancelled")
+    else:
+        db.update_batch_run(batch_id, status="completed")
+
+
+def run_bulk_phase_b(
+    *,
+    job_ids: list[int],
+    cfg: AppConfig,
+    db_path: Path,
+    config_path: Path | None = None,
+    env_path: Path | None = None,
+    stages: Literal["generate_only", "review_only", "generate_and_review"] = "generate_and_review",
+    auto_revise: bool = True,
+    audit_only: bool = False,
+    auto_sync: bool = True,
+    archetype_overrides: dict[int, str] | None = None,
+    force_regenerate: bool = False,
+    dry_run: bool | None = None,
+) -> dict[str, Any]:
+    """Validate eligible jobs, persist a sequential Phase B batch run, and start background execution."""
+    deduped_ids = list(dict.fromkeys(int(j) for j in job_ids))
+    if not deduped_ids or len(deduped_ids) > 10:
+        raise ValueError("Batch Phase B accepts between 1 and 10 job IDs.")
+
+    db = StateDB(db_path)
+    active = db.get_active_batch_run()
+    if active is not None:
+        raise ValueError(f"Batch #{active['id']} is already {active['status']}. Wait or stop it before starting another.")
+
+    budget = db.get_budget_status(cfg.budget)
+    if budget.get("hard_stop_reached"):
+        raise BudgetExceededError("Budget hard cap already reached. Increase cap or disable hard stop in Tab 5.")
+
+    items: list[dict[str, Any]] = []
+    overrides = archetype_overrides or {}
+    for jid in deduped_ids:
+        job = db.get_job(jid)
+        if not job:
+            raise ValueError(f"Job {jid} not found.")
+        if str(job.get("status") or "") not in PHASE_B_ELIGIBLE_STATUSES:
+            raise ValueError(
+                f"Job #{jid} ({job.get('company')}) has status '{job.get('status')}'. Approve it before Phase B."
+            )
+        arch = str(overrides.get(jid) or job.get("archetype") or "").strip()
+        if arch and arch != job.get("archetype"):
+            db.update_job_fields(jid, archetype=arch)
+        items.append(
+            {
+                "job_id": jid,
+                "company": job.get("company", ""),
+                "title": job.get("title", ""),
+                "archetype": arch,
+            }
+        )
+
+    effective_dry_run = cfg.app.dry_run if dry_run is None else dry_run
+    batch = db.create_batch_run(
+        items,
+        stages=stages,
+        auto_revise=auto_revise,
+        audit_only=audit_only,
+        auto_sync=auto_sync,
+    )
+    batch_id = int(batch["id"])
+    fut = _BATCH_EXECUTOR.submit(
+        _run_batch_worker,
+        batch_id=batch_id,
+        job_ids=deduped_ids,
+        cfg=cfg,
+        db_path=db_path,
+        config_path=config_path,
+        env_path=env_path,
+        stages=stages,
+        auto_revise=auto_revise,
+        audit_only=audit_only,
+        auto_sync=auto_sync,
+        force_regenerate=force_regenerate,
+        dry_run=effective_dry_run,
+    )
+    _BATCH_FUTURES[batch_id] = fut
+    return batch
+
+
+def wait_for_batch_run(db: StateDB, batch_id: int, timeout: float = 30.0) -> dict[str, Any]:
+    """Wait for a submitted batch run future to finish and return its persisted DB snapshot."""
+    fut = _BATCH_FUTURES.get(batch_id)
+    if fut is not None:
+        fut.result(timeout=timeout)
+    return db.get_batch_run(batch_id) or {}
