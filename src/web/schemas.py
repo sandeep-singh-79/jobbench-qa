@@ -88,6 +88,8 @@ class VaultLockRequest(BaseModel):
 class ProviderKeyRequest(BaseModel):
     provider: str = Field(min_length=1, max_length=64)
     api_key: str = Field(min_length=1, max_length=512)
+    passphrase: str | None = Field(default=None, max_length=256)
+    remember_in_keyring: bool = True
 
 
 class PortalUpsertRequest(BaseModel):

@@ -152,11 +152,17 @@ def test_in_app_credentials_and_dynamic_portals(tmp_path: Path):
 
 
 def test_provider_api_keys_vault_crud(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     cfg_copy = tmp_path / "config.yaml"
-    shutil.copy(EXAMPLE_CONFIG_PATH, cfg_copy)
+    vault_path = tmp_path / "credentials.local.enc"
     env_file = tmp_path / ".env"
     env_file.write_text("GSHEET_TRACKER_ID=keep-me\n", encoding="utf-8")
+    raw = (
+        EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8")
+        .replace('vault_file: "config/credentials.local.enc"', f'vault_file: "{vault_path}"')
+    )
+    cfg_copy.write_text(raw, encoding="utf-8")
 
     app = create_app(
         config_path=cfg_copy,
@@ -166,16 +172,18 @@ def test_provider_api_keys_vault_crud(tmp_path: Path, monkeypatch):
     )
     client = TestClient(app)
 
+    # Uninitialized vault falls back to .env (matching credentials vault)
     save_res = client.put(
         "/api/providers/keys",
         json={"provider": "anthropic", "api_key": "sk-ant-secret-value-123"},
     )
     assert save_res.status_code == 200
     assert "sk-ant-secret-value-123" not in save_res.text
+    assert save_res.json()["stored_in"] == ".env"
     assert save_res.json()["provider_health"]["anthropic"]["key_status"] == "SET"
+    assert save_res.json()["provider_health"]["anthropic"]["key_source"] == "dotenv"
     assert save_res.json()["provider_health"]["anthropic"]["ready"] is True
     assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
-    # Existing .env entries remain intact
     env_text = env_file.read_text(encoding="utf-8")
     assert "GSHEET_TRACKER_ID=keep-me" in env_text
     assert "ANTHROPIC_API_KEY=sk-ant-secret-value-123" in env_text
@@ -194,19 +202,122 @@ def test_provider_api_keys_vault_crud(tmp_path: Path, monkeypatch):
     assert "ANTHROPIC_API_KEY" not in env_file.read_text(encoding="utf-8")
 
 
+def test_provider_api_keys_encrypted_vault_lifecycle_and_423_locked(tmp_path: Path, monkeypatch):
+    from src import vault
+
+    fake_kr: dict[tuple[str, str], str] = {}
+    monkeypatch.setattr(vault, "_keyring_backend_ready", lambda: True)
+    monkeypatch.setattr(vault.keyring, "get_password", lambda s, a: fake_kr.get((s, a)))
+    monkeypatch.setattr(vault.keyring, "set_password", lambda s, a, v: fake_kr.__setitem__((s, a), v))
+    monkeypatch.setattr(vault.keyring, "delete_password", lambda s, a: fake_kr.pop((s, a), None))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    for env_name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "NINE_ROUTER_API_KEY"):
+        monkeypatch.delenv(env_name, raising=False)
+
+    cfg_copy = tmp_path / "config.yaml"
+    vault_path = tmp_path / "credentials.local.enc"
+    cred_path = tmp_path / "credentials.local.yaml"
+    env_file = tmp_path / ".env"
+    env_file.write_text("GSHEET_TRACKER_ID=keep-me\nANTHROPIC_API_KEY=sk-ant-legacy-000\n", encoding="utf-8")
+    raw = (
+        EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8")
+        .replace('credentials_file: "config/credentials.local.yaml"', f'credentials_file: "{cred_path}"')
+        .replace('vault_file: "config/credentials.local.enc"', f'vault_file: "{vault_path}"')
+    )
+    cfg_copy.write_text(raw, encoding="utf-8")
+
+    app = create_app(
+        config_path=cfg_copy,
+        dry_run=True,
+        db_path_override=tmp_path / "prov_vault_api.db",
+        env_path_override=env_file,
+    )
+    client = TestClient(app)
+
+    # 1. Setup vault auto-migrates plaintext provider key out of .env
+    setup_res = client.post(
+        "/api/vault/setup",
+        json={"passphrase": "StrongVaultPass!2026", "remember_in_keyring": False},
+    )
+    assert setup_res.status_code == 200
+    assert setup_res.json()["vault_status"]["provider_key_count"] == 1
+    assert setup_res.json()["vault_status"]["migrated_provider_count"] == 1
+    assert setup_res.json()["provider_health"]["anthropic"]["key_source"] == "encrypted_vault"
+    assert "ANTHROPIC_API_KEY" not in env_file.read_text(encoding="utf-8")
+    assert "GSHEET_TRACKER_ID=keep-me" in env_file.read_text(encoding="utf-8")
+
+    # 2. Save new provider key into unlocked encrypted vault (never touches .env)
+    save_res = client.put(
+        "/api/providers/keys",
+        json={"provider": "openai", "api_key": "sk-openai-vault-999"},
+    )
+    assert save_res.status_code == 200
+    assert "sk-openai-vault-999" not in save_res.text
+    assert save_res.json()["stored_in"] == "credentials.local.enc"
+    assert save_res.json()["vault_status"]["provider_key_count"] == 2
+    assert save_res.json()["provider_health"]["openai"]["key_status"] == "SET"
+    assert save_res.json()["provider_health"]["openai"]["key_source"] == "encrypted_vault"
+    assert "sk-openai-vault-999" not in env_file.read_text(encoding="utf-8")
+    assert "sk-openai-vault-999" not in vault_path.read_text(encoding="utf-8")
+
+    # 3. Lock vault -> status shows LOCKED for vault keys, 423 on write/delete, vault_locked on test
+    lock_res = client.post("/api/vault/lock", json={"clear_keyring_slot": True})
+    assert lock_res.status_code == 200
+    assert lock_res.json()["provider_health"]["openai"]["key_status"] == "LOCKED"
+    assert lock_res.json()["provider_health"]["openai"]["key_source"] == "encrypted_vault_locked"
+    assert lock_res.json()["provider_health"]["openai"]["ready"] is False
+    assert lock_res.json()["provider_health"]["gemini"]["key_status"] == "NOT SET"
+
+    blocked_put = client.put(
+        "/api/providers/keys",
+        json={"provider": "gemini", "api_key": "gem-should-not-write"},
+    )
+    assert blocked_put.status_code == 423
+    assert "GEMINI_API_KEY" not in env_file.read_text(encoding="utf-8")
+
+    blocked_del = client.delete("/api/providers/keys/openai")
+    assert blocked_del.status_code == 423
+
+    locked_test = client.post("/api/providers/openai/test")
+    assert locked_test.status_code == 200
+    assert locked_test.json()["ok"] is False
+    assert locked_test.json()["status"] == "vault_locked"
+
+    # 4. Unlock and delete works cleanly
+    unlock_res = client.post(
+        "/api/vault/unlock",
+        json={"passphrase": "StrongVaultPass!2026", "remember_in_keyring": False},
+    )
+    assert unlock_res.status_code == 200
+    assert unlock_res.json()["provider_health"]["openai"]["key_status"] == "SET"
+
+    del_res = client.delete("/api/providers/keys/openai")
+    assert del_res.status_code == 200
+    assert del_res.json()["deleted"] is True
+    assert del_res.json()["provider_health"]["openai"]["key_status"] == "NOT SET"
+    assert del_res.json()["vault_status"]["provider_key_count"] == 1
+
+
 def test_9router_key_probe_checks_chat_completions_auth(tmp_path: Path, monkeypatch):
     import httpx
 
     from src import config as cfg_mod
     from src.config import load_config, test_provider_key
 
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     monkeypatch.delenv("NINE_ROUTER_API_KEY", raising=False)
     cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.storage.credentials_file = str(tmp_path / "credentials.local.yaml")
+    cfg.storage.vault_file = str(tmp_path / "credentials.local.enc")
     cfg.app.dry_run = False
     cfg.providers["9router"].allow_empty_key = False
     env_file = tmp_path / ".env"
 
-    monkeypatch.setattr(cfg_mod, "probe_9router", lambda *a, **kw: (True, ["oc/deepseek-v4.1-flash-free"]))
+    monkeypatch.setattr(
+        cfg_mod,
+        "probe_9router",
+        lambda *a, **kw: (True, ["oc/big-pickle", "oc/deepseek-v4.1-flash-free"]),
+    )
 
     missing = test_provider_key("9router", cfg, env_path=env_file)
     assert missing["ok"] is False
@@ -233,6 +344,8 @@ def test_9router_key_probe_checks_chat_completions_auth(tmp_path: Path, monkeypa
     bad = test_provider_key("9router", cfg, env_path=env_file)
     assert bad["ok"] is False
     assert bad["status"] == "invalid_key"
+    assert bad["key_source"] == "dotenv"
+    assert "source=dotenv" in bad["message"]
 
     env_file.write_text("NINE_ROUTER_API_KEY=valid-key\n", encoding="utf-8")
     good = test_provider_key("9router", cfg, env_path=env_file)

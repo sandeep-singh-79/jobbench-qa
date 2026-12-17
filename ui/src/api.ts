@@ -156,8 +156,16 @@ export const api = {
     req<any>(`/api/credentials/${encodeURIComponent(portal)}/test`, { method: "POST" }),
   deleteCredentials: (portal: string) =>
     req<any>(`/api/credentials/${encodeURIComponent(portal)}`, { method: "DELETE" }),
-  saveProviderKey: (provider: string, api_key: string) =>
-    req<any>("/api/providers/keys", { method: "PUT", body: JSON.stringify({ provider, api_key }) }),
+  saveProviderKey: (provider: string, api_key: string, passphrase?: string, remember_in_keyring = true) =>
+    req<any>("/api/providers/keys", {
+      method: "PUT",
+      body: JSON.stringify({
+        provider,
+        api_key,
+        passphrase: passphrase || undefined,
+        remember_in_keyring,
+      }),
+    }),
   deleteProviderKey: (provider: string) =>
     req<any>(`/api/providers/keys/${encodeURIComponent(provider)}`, { method: "DELETE" }),
   testProviderKey: (provider: string) =>

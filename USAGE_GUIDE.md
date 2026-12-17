@@ -14,15 +14,24 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
    ```
    Open `http://127.0.0.1:8420` in your browser.
 2. **Check the `System Setup` banner on Tab 0 (`Dashboard & Today`):**
-   - **Providers:** Should show `READY` when `9Router` (`http://localhost:20128/v1`) or an API key in `.env` is active.
+   - **Providers:** Should show `READY` when `9Router` (`http://localhost:20128/v1`) or a provider API key (saved in the encrypted vault, `.env`, or `shell_env`) is active.
    - **Master CV:** Should show `READY` (`data/master_cv.docx`).
    - **ego-lite:** Should show `READY` once `ego lite.app` onboarding is completed.
    - **Portal Creds:** Click **Configure Credentials & Portals →** to jump straight to **Tab 5**.
-3. **Set Master Passphrase & Enter Local-Only Portal Credentials (Tab 5 → `Encrypted Portal Credentials Vault`):**
-   - Set a **Master Passphrase** (min 8 chars) and click **Encrypt & Initialize** (leave **Cache wrapped unlock key in OS Keychain** checked for zero-prompt daily runs on this Mac). Any existing plaintext passwords in `config/credentials.local.yaml` are automatically migrated into AES-256-GCM encrypted `config/credentials.local.enc` (`chmod 600`) and scrubbed from YAML.
-   - Select a portal (`linkedin`, `naukri`, `indeed`, or any custom portal you added), enter your **Email / Username** and **Password**, and click **Save Local Credentials**. Credentials are never synced online or returned in API responses (only `SET` / `NOT SET` / `LOCKED` is shown).
+3. **Set Master Passphrase & Encrypt Local Secrets (Tab 5 → `Encrypted Portal Credentials Vault` or `AI Model Provider API Keys Vault`):**
+   - Set a **Master Passphrase** (min 8 chars) and click **Encrypt & Initialize** (leave **Cache wrapped unlock key in OS Keychain** checked for zero-prompt daily runs on this Mac). Any existing plaintext passwords in `config/credentials.local.yaml` and provider API keys in local `.env` are automatically migrated into the shared AES-256-GCM encrypted `config/credentials.local.enc` (`chmod 600`) and scrubbed from plaintext files (leaving unrelated `.env` entries intact).
+   - **Portal Credentials:** Select a portal (`linkedin`, `naukri`, `indeed`, or any custom portal you added), enter your **Email / Username** and **Password**, and click **Save Local Credentials**. Credentials are never synced online or returned in API responses (only `SET` / `NOT SET` / `LOCKED` is shown).
    - Click **Test Sign-In** next to any `SET` portal to verify login inside an isolated `ego-browser` Space (if 2FA/CAPTCHA verification is triggered, complete it in the open `ego-browser` window so the session cookies persist in that Space).
-4. **Add Extra Portals to Scrape (Tab 5 → `Add / Configure Scrape Portals`):**
+   - **AI Model Provider Keys:** Select a provider (`9router`, `anthropic`, `gemini`, `openai`, `openrouter`), paste its API key, and click **Save API Key**, then click **Verify**. Keys are decrypted lazily only at request/verify time (`shell_env` overrides the vault if exported).
+4. **Precondition (Outside Sandbox) — Connect Google Drive & Sheets (Tab 5 → `Google Drive & Sheets Connection`):**
+   - Required before running **Pull Google Drive Data** (Tab 0) or live Drive/Sheets sync (Phases B/C) outside the Antigravity sandbox (once the shared vault is initialized & unlocked):
+     1. In [Google Cloud Console](https://console.cloud.google.com/), create a project (e.g. `agentic-job-ops`).
+     2. **APIs & Services → Library** → enable **Google Drive API** and **Google Sheets API**.
+     3. **Google Auth Platform / OAuth consent screen** → choose **External** (Testing mode) and add your Gmail address under **Test users**.
+     4. **Clients → Create OAuth client ID** → Application type: **Desktop app** → download `client_secret_*.json`.
+     5. Keep **Backend Mode** on `auto` (or `api`), paste/load the JSON in Tab 5, and click **Connect Google Account** (or run `.venv/bin/python -m src.cli google-auth --client-secret-file ~/Downloads/client_secret.json --backend api`).
+   - Optionally pin exact `GDRIVE_MASTER_PROMPT_ID`, `GDRIVE_MASTER_CV_ID`, `GDRIVE_APPLICATIONS_FOLDER_ID`, `GSHEET_TRACKER_ID`, and `GSHEET_REPORTS_ID` in gitignored `.env` (or leave blank to resolve by exact file title).
+5. **Add Extra Portals to Scrape (Tab 5 → `Add / Configure Scrape Portals`):**
    - Enter a **Portal Name / Slug** (e.g., `instahyre`, `wellfound`, `cutshort`).
    - Choose **Primary Driver**:
      - `bs4` (`httpx` + `BeautifulSoup4`) for static/public job pages.
@@ -34,6 +43,7 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
 ### Option B: Interactive Setup via CLI
 ```bash
 .venv/bin/python -m src.cli setup
+.venv/bin/python -m src.cli google-auth --client-secret-file ~/Downloads/client_secret.json --backend api
 .venv/bin/python -m src.cli vault status
 .venv/bin/python -m src.cli doctor
 ```
@@ -131,7 +141,7 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
      ```bash
      .venv/bin/python -m src.cli google-auth --client-secret-file ~/Downloads/client_secret.json --backend api
      ```
-- **AI Model Provider API Keys Vault:** Set, **Verify** (`/models` read-only check), or clear API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `NINE_ROUTER_API_KEY`) directly in gitignored `.env` (`chmod 600`), never returned in HTTP responses.
+- **AI Model Provider API Keys Vault:** Shares the same dual-slot AES-256-GCM vault (`config/credentials.local.enc`, `chmod 600`) with inline lock/unlock controls. Set, **Verify** (live `/models` or 9Router `/chat/completions` auth check), or clear API keys (`NINE_ROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`). Keys are decrypted lazily only during provider requests or verification (`shell_env` overrides the vault if exported; locked vaults return HTTP `423` with no plaintext fallback; uninitialized vaults fall back to `.env` until encrypted and auto-migrated on setup/unlock). Values are never returned in HTTP responses.
 - **Add / Configure Scrape Portals:** Add, tune, or delete job portals (`config/config.yaml`).
 - **Review Gate, Budget & Token Management:** Adjust `review_threshold`, `max_review_loops`, `dry_run`, and budget guardrails (`daily_usd_cap`, `monthly_usd_cap`, `max_tokens_per_job`, `soft_downgrade_pct`, `hard_stop_at_cap`), plus inspect **Tier & Per-Stage Model Routing** (`discover` on Flash, `generate`/`review` on Sonnet, `escalate` on Opus).
 - **Least-Privilege Tool Matrix:** Read-only audit view of allowed/denied actions and Hermes `toolsets` per agent role.
@@ -155,6 +165,6 @@ Open your AI CLI inside the `hermes-job-ops` repository root (which loads `AGENT
   .venv/bin/python -m examples.run_dry_run_demo
   .venv/bin/python -m src.cli ui --dry-run
   ```
-- **9Router Offline:** Ensure 9Router is listening on `http://localhost:20128/v1`, or set a backup API key (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`) in `.env` so `llm_router.py` fails over automatically.
+- **9Router Offline:** Ensure 9Router is listening on `http://localhost:20128/v1`, or save a backup API key (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`) in Tab 5's **AI Model Provider API Keys Vault** (`config/credentials.local.enc`, or `.env` before vault init) so `llm_router.py` fails over automatically.
 - **`ego-browser` Missing:** Open `ego lite.app` once to finish onboarding (`~/.local/bin/ego-browser`), then re-run `.venv/bin/python -m src.cli doctor`.
 - **Moving to Another macOS User:** Follow [MOVE_TO_ANOTHER_USER.md](MOVE_TO_ANOTHER_USER.md).

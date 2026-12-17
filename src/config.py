@@ -274,25 +274,60 @@ def probe_9router(base_url: str = "http://localhost:20128/v1", timeout: float = 
     return False, []
 
 
-def check_provider_health(cfg: AppConfig, env_path: Path | None = None) -> dict[str, dict[str, Any]]:
-    """Return non-secret provider readiness (SET / NOT SET / REACHABLE)."""
-    env = load_env_dict(env_path)
-    target_env = env_path or DEFAULT_ENV_PATH
-    dotenv_map = {k: v for k, v in dotenv_values(target_env).items() if v is not None} if target_env.exists() else {}
-    hermes_path = Path.home() / ".hermes" / ".env"
-    hermes_map = {k: v for k, v in dotenv_values(hermes_path).items() if v is not None} if hermes_path.exists() else {}
+def _read_single_dotenv_key(env_file: Path, key: str) -> str:
+    if not key or not env_file.exists():
+        return ""
+    values = dotenv_values(env_file)
+    return (values.get(key) or "").strip()
 
+
+def resolve_provider_api_key(
+    provider_name: str,
+    cfg: AppConfig,
+    env_path: Path | None = None,
+) -> tuple[str, str]:
+    """Resolve (api_key, source) lazily at use time without caching or logging secrets.
+
+    Precedence: shell_env > encrypted_vault > local .env (dotenv) > ~/.hermes/.env (hermes_env).
+    """
+    from src.vault import VaultLockedError, get_vault_provider_index, get_vault_provider_key
+
+    pname = provider_name.strip().lower()
+    prov = cfg.providers.get(pname)
+    if prov is None or not prov.key_env:
+        return "", "none"
+
+    shell_val = (os.environ.get(prov.key_env, "") or "").strip()
+    if shell_val:
+        return shell_val, "shell_env"
+
+    try:
+        vault_val = get_vault_provider_key(cfg, pname)
+        if vault_val:
+            return vault_val.strip(), "encrypted_vault"
+    except VaultLockedError:
+        if pname in get_vault_provider_index(cfg):
+            return "", "encrypted_vault_locked"
+
+    target_env = env_path or DEFAULT_ENV_PATH
+    dotenv_val = _read_single_dotenv_key(target_env, prov.key_env)
+    if dotenv_val:
+        return dotenv_val, "dotenv"
+
+    hermes_val = _read_single_dotenv_key(Path.home() / ".hermes" / ".env", prov.key_env)
+    if hermes_val:
+        return hermes_val, "hermes_env"
+
+    return "", "none"
+
+
+def check_provider_health(cfg: AppConfig, env_path: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Return non-secret provider readiness (SET / NOT SET / LOCKED / REACHABLE)."""
     status: dict[str, dict[str, Any]] = {}
     for name, prov in cfg.providers.items():
-        key_set = bool(env.get(prov.key_env, "").strip()) if prov.key_env else False
-        key_source = "none"
-        if prov.key_env and key_set:
-            if (os.environ.get(prov.key_env, "") or "").strip():
-                key_source = "shell_env"
-            elif (dotenv_map.get(prov.key_env, "") or "").strip():
-                key_source = "dotenv"
-            elif (hermes_map.get(prov.key_env, "") or "").strip():
-                key_source = "hermes_env"
+        api_key, key_source = resolve_provider_api_key(name, cfg, env_path=env_path)
+        key_set = bool(api_key)
+        is_locked = key_source == "encrypted_vault_locked"
 
         reachable: bool | None = None
         live_models: list[str] = []
@@ -300,16 +335,24 @@ def check_provider_health(cfg: AppConfig, env_path: Path | None = None) -> dict[
             reachable, live_models = probe_9router(prov.base_url)
         key_ok = key_set or prov.allow_empty_key
         ready = (
-            prov.transport == "mock"
-            or (reachable is True and key_ok)
-            or (key_set and (reachable is not False))
+            False
+            if is_locked
+            else (
+                prov.transport == "mock"
+                or (reachable is True and key_ok)
+                or (key_set and (reachable is not False))
+            )
         )
         status[name] = {
             "label": prov.label,
             "transport": prov.transport,
             "base_url": prov.base_url,
             "key_env": prov.key_env or None,
-            "key_status": "SET" if key_set else ("NOT_REQUIRED" if prov.allow_empty_key else "NOT SET"),
+            "key_status": (
+                "LOCKED"
+                if is_locked
+                else ("SET" if key_set else ("NOT_REQUIRED" if prov.allow_empty_key else "NOT SET"))
+            ),
             "key_source": key_source,
             "reachable": reachable,
             "ready": ready,
@@ -425,6 +468,27 @@ def check_portal_credentials_status(cfg: AppConfig, env_path: Path | None = None
     return result
 
 
+def _prepare_vault_for_write(
+    cfg: AppConfig,
+    *,
+    passphrase: str | None,
+    remember_in_keyring: bool,
+    env_path: Path | None = None,
+) -> bool:
+    """Ensure vault is initialized/unlocked when passphrase is supplied; return whether vault envelope exists."""
+    from src.vault import load_vault_envelope, setup_or_rotate_vault, unlock_vault
+
+    vault_path = resolve_path(cfg.storage.vault_file)
+    exists = load_vault_envelope(vault_path) is not None
+    if passphrase:
+        if not exists:
+            setup_or_rotate_vault(cfg, passphrase, remember_in_keyring=remember_in_keyring, env_path=env_path)
+        else:
+            unlock_vault(cfg, passphrase, remember_in_keyring=remember_in_keyring, env_path=env_path)
+        return True
+    return exists
+
+
 def save_portal_credentials(
     portal_name: str,
     email: str,
@@ -435,7 +499,7 @@ def save_portal_credentials(
     remember_in_keyring: bool = True,
 ) -> Path:
     """Persist portal credentials in encrypted vault (when initialized/passphrase given) or local YAML fallback (0600)."""
-    from src.vault import load_vault_envelope, setup_or_rotate_vault, upsert_vault_portal
+    from src.vault import upsert_vault_portal
 
     slug = re.sub(r"[^a-z0-9_]+", "_", portal_name.strip().lower()).strip("_")
     if not slug:
@@ -443,17 +507,7 @@ def save_portal_credentials(
     if not email.strip() or not password:
         raise ValueError("Both email/username and password are required.")
 
-    vault_path = resolve_path(cfg.storage.vault_file)
-    if passphrase:
-        if load_vault_envelope(vault_path) is None:
-            setup_or_rotate_vault(cfg, passphrase, remember_in_keyring=remember_in_keyring)
-        else:
-            from src.vault import unlock_vault
-
-            unlock_vault(cfg, passphrase, remember_in_keyring=remember_in_keyring)
-        return upsert_vault_portal(cfg, slug, email.strip(), password)
-
-    if load_vault_envelope(vault_path) is not None:
+    if _prepare_vault_for_write(cfg, passphrase=passphrase, remember_in_keyring=remember_in_keyring):
         return upsert_vault_portal(cfg, slug, email.strip(), password)
 
     cred_path = resolve_path(cfg.storage.credentials_file)
@@ -573,7 +627,7 @@ def redact_config_for_ui(cfg: AppConfig, env_path: Path | None = None) -> dict[s
     data = cfg.model_dump()
     data["provider_health"] = check_provider_health(cfg, env_path=env_path)
     data["portal_credentials_status"] = check_portal_credentials_status(cfg, env_path=env_path)
-    data["vault_status"] = get_vault_status(cfg)
+    data["vault_status"] = get_vault_status(cfg, env_path=env_path)
     data["google_oauth_status"] = get_google_oauth_status(cfg)
     return data
 
@@ -603,9 +657,13 @@ def save_provider_api_key(
     provider_name: str,
     api_key: str,
     cfg: AppConfig,
+    passphrase: str | None = None,
+    remember_in_keyring: bool = True,
     env_path: Path | None = None,
 ) -> tuple[str, Path]:
-    """Persist an AI provider API key ONLY in local gitignored .env (chmod 600)."""
+    """Persist an AI provider API key in encrypted vault (when initialized/passphrase given) or .env fallback (0600)."""
+    from src.vault import upsert_vault_provider_key
+
     pname = provider_name.strip().lower()
     if pname not in cfg.providers:
         raise ValueError(f"Unknown provider '{provider_name}'.")
@@ -615,7 +673,21 @@ def save_provider_api_key(
     cleaned = api_key.strip()
     if not cleaned or any(c in cleaned for c in ("\n", "\r")):
         raise ValueError("Invalid API key.")
+
     target_env = env_path or DEFAULT_ENV_PATH
+    if _prepare_vault_for_write(
+        cfg,
+        passphrase=passphrase,
+        remember_in_keyring=remember_in_keyring,
+        env_path=target_env,
+    ):
+        # Propagate VaultLockedError when initialized & locked — never silently fall back to plaintext .env
+        saved_path = upsert_vault_provider_key(cfg, pname, cleaned)
+        if _read_single_dotenv_key(target_env, prov.key_env):
+            _update_dotenv_key(target_env, prov.key_env, None)
+        return prov.key_env, saved_path
+
+    # Uninitialized vault fallback mirrors save_portal_credentials (chmod 600)
     _update_dotenv_key(target_env, prov.key_env, cleaned)
     return prov.key_env, target_env
 
@@ -625,15 +697,65 @@ def delete_provider_api_key(
     cfg: AppConfig,
     env_path: Path | None = None,
 ) -> bool:
-    """Remove an AI provider API key from local gitignored .env."""
+    """Remove an AI provider API key from encrypted vault and/or local .env."""
+    from src.vault import delete_vault_provider_key, load_vault_envelope
+
     pname = provider_name.strip().lower()
     if pname not in cfg.providers or not cfg.providers[pname].key_env:
         return False
+
+    vault_path = resolve_path(cfg.storage.vault_file)
+    removed = False
+
+    if load_vault_envelope(vault_path) is not None:
+        # Propagate VaultLockedError when locked so API returns 423
+        removed = delete_vault_provider_key(cfg, pname) or removed
+
     target_env = env_path or DEFAULT_ENV_PATH
-    if not target_env.exists():
-        return False
-    _update_dotenv_key(target_env, cfg.providers[pname].key_env, None)
-    return True
+    if _read_single_dotenv_key(target_env, cfg.providers[pname].key_env):
+        _update_dotenv_key(target_env, cfg.providers[pname].key_env, None)
+        removed = True
+
+    return removed
+
+
+def _extract_http_error_detail(resp: httpx.Response) -> str:
+    """Extract a short non-secret error message from an HTTP error response."""
+    try:
+        payload = resp.json()
+        if isinstance(payload, dict):
+            err = payload.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                return str(err["message"])[:120]
+            if payload.get("message"):
+                return str(payload["message"])[:120]
+    except ValueError:
+        pass
+    return ""
+
+
+def _select_9router_probe_model(live_models: list[str], configured_models: list[str]) -> str:
+    """Pick a fast live model for 9Router auth probing, preferring configured flash/free models."""
+    live_set = set(live_models)
+    configured_live = [m for m in configured_models if not live_set or m in live_set]
+    for predicate in (
+        lambda m: "flash" in m and m.endswith("-free"),
+        lambda m: m.endswith("-free"),
+    ):
+        match = next((m for m in configured_live if predicate(m)), None)
+        if match:
+            return match
+    if configured_live:
+        return configured_live[0]
+    for predicate in (
+        lambda m: "flash" in m and m.endswith("-free"),
+        lambda m: m.endswith("-free"),
+        lambda m: m.startswith("oc/"),
+    ):
+        match = next((m for m in live_models if predicate(m)), None)
+        if match:
+            return match
+    return live_models[0] if live_models else "oc/deepseek-v4.1-flash-free"
 
 
 def test_provider_key(
@@ -650,8 +772,15 @@ def test_provider_key(
     if prov.transport == "mock":
         return {"provider": pname, "ok": True, "status": "mock_ready", "message": "Deterministic dry-run mock provider is ready."}
 
-    env = load_env_dict(env_path)
-    api_key = env.get(prov.key_env, "").strip() if prov.key_env else ""
+    api_key, key_source = resolve_provider_api_key(pname, cfg, env_path=env_path)
+    if key_source == "encrypted_vault_locked":
+        return {
+            "provider": pname,
+            "ok": False,
+            "status": "vault_locked",
+            "message": "Encrypted credential vault is locked. Unlock with Master Passphrase first.",
+        }
+
     if pname == "9router" or "localhost" in prov.base_url or "127.0.0.1" in prov.base_url:
         if cfg.app.dry_run:
             return {
@@ -679,14 +808,13 @@ def test_provider_key(
                 "model_count": len(models),
                 "message": f"9Router is reachable ({len(models)} models), but {prov.key_env} is NOT SET. Create/copy an API key at http://localhost:20128 and save it here.",
             }
-        probe_model = next((m for m in models if m.endswith("-free") or m.startswith("oc/")), None) or (
-            models[0] if models else (prov.models[0] if prov.models else "oc/deepseek-v4.1-flash-free")
-        )
+        probe_model = _select_9router_probe_model(models, prov.models)
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        chat_timeout = max(timeout, min(float(prov.timeout_seconds), 20.0))
         try:
-            with httpx.Client(timeout=timeout) as client:
+            with httpx.Client(timeout=chat_timeout) as client:
                 chat_resp = client.post(
                     prov.base_url.rstrip("/") + "/chat/completions",
                     headers=headers,
@@ -697,12 +825,18 @@ def test_provider_key(
                     },
                 )
                 if chat_resp.status_code in (401, 403):
+                    detail = _extract_http_error_detail(chat_resp)
+                    detail_suffix = f": {detail}" if detail else ""
                     return {
                         "provider": pname,
                         "ok": False,
                         "status": "missing_key" if not api_key else "invalid_key",
+                        "key_source": key_source,
                         "model_count": len(models),
-                        "message": f"9Router rejected API key on /chat/completions (HTTP {chat_resp.status_code}). Check NINE_ROUTER_API_KEY from http://localhost:20128.",
+                        "message": (
+                            f"9Router rejected API key (source={key_source}) on /chat/completions "
+                            f"(HTTP {chat_resp.status_code}{detail_suffix}). Check NINE_ROUTER_API_KEY from http://localhost:20128."
+                        ),
                     }
         except httpx.HTTPError as exc:
             return {
@@ -725,7 +859,7 @@ def test_provider_key(
             "provider": pname,
             "ok": False,
             "status": "missing_key",
-            "message": f"{prov.key_env} is NOT SET in local .env.",
+            "message": f"{prov.key_env} is NOT SET in encrypted vault or local .env.",
         }
 
     if cfg.app.dry_run:
@@ -759,11 +893,14 @@ def test_provider_key(
                     "message": f"{prov.label} authenticated cleanly (HTTP 200).",
                 }
             if resp.status_code in (401, 403):
+                detail = _extract_http_error_detail(resp)
+                detail_suffix = f": {detail}" if detail else ""
                 return {
                     "provider": pname,
                     "ok": False,
                     "status": "invalid_key",
-                    "message": f"{prov.label} rejected API key (HTTP {resp.status_code}).",
+                    "key_source": key_source,
+                    "message": f"{prov.label} rejected API key (source={key_source}, HTTP {resp.status_code}{detail_suffix}).",
                 }
             return {
                 "provider": pname,

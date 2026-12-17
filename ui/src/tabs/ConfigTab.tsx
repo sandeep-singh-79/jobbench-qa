@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { Cpu, Globe, KeyRound, Loader2, Lock, LogIn, Plus, Save, Shield, Trash2, Unlock } from "lucide-react";
+import { Cpu, Globe, KeyRound, Loader2, LogIn, Plus, Save, Shield, Trash2 } from "lucide-react";
+import { VaultControlPanel, VaultStatusBadge } from "../components/VaultControls";
 
 interface Props {
   config: any;
@@ -17,7 +18,12 @@ interface Props {
   onLockVault: (clearKeyringSlot?: boolean) => Promise<void>;
   onTestCredentials: (portal: string) => Promise<any>;
   onDeleteCredentials: (portal: string) => Promise<void>;
-  onSaveProviderKey: (provider: string, apiKey: string) => Promise<void>;
+  onSaveProviderKey: (
+    provider: string,
+    apiKey: string,
+    passphrase?: string,
+    rememberInKeyring?: boolean
+  ) => Promise<void>;
   onDeleteProviderKey: (provider: string) => Promise<void>;
   onTestProviderKey: (provider: string) => Promise<any>;
   onUpsertPortal: (payload: Record<string, unknown>) => Promise<void>;
@@ -66,14 +72,11 @@ export const ConfigTab: React.FC<Props> = ({
   const [credPortal, setCredPortal] = useState("linkedin");
   const [credEmail, setCredEmail] = useState("");
   const [credPassword, setCredPassword] = useState("");
-  const [vaultPassphrase, setVaultPassphrase] = useState("");
-  const [vaultCurrentPassphrase, setVaultCurrentPassphrase] = useState("");
   const [rememberInKeyring, setRememberInKeyring] = useState(true);
-  const [showRotateVault, setShowRotateVault] = useState(false);
   const [testingPortal, setTestingPortal] = useState<string | null>(null);
   const [credTestResults, setCredTestResults] = useState<Record<string, any>>({});
 
-  // Local-only AI provider API key state (saved to gitignored .env, never browser storage)
+  // Local-only AI provider API key state (stored in encrypted vault when initialized, never browser storage)
   const [keyProvider, setKeyProvider] = useState("9router");
   const [providerApiKey, setProviderApiKey] = useState("");
   const [testingProvider, setTestingProvider] = useState<string | null>(null);
@@ -133,8 +136,16 @@ export const ConfigTab: React.FC<Props> = ({
     keyring_slot_present: false,
     keyring_available: false,
     plaintext_legacy_count: 0,
+    plaintext_provider_key_count: 0,
     vault_file: "config/credentials.local.enc",
   };
+  const migrationParts = [
+    vaultStatus.plaintext_legacy_count > 0 ? `${vaultStatus.plaintext_legacy_count} plaintext portal entry` : "",
+    (vaultStatus.plaintext_provider_key_count || 0) > 0
+      ? `${vaultStatus.plaintext_provider_key_count} .env API key`
+      : "",
+  ].filter(Boolean);
+  const migrationSummary = migrationParts.length > 0 ? `auto-migrates ${migrationParts.join(" & ")}` : undefined;
   const providerHealthMap = config.provider_health || {};
   const keyedProviders = Object.entries(providerHealthMap).filter(
     ([name, info]: [string, any]) => name !== "mock" && Boolean(info?.key_env)
@@ -143,7 +154,7 @@ export const ConfigTab: React.FC<Props> = ({
   const handleProviderKeySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!providerApiKey.trim()) return;
-    await onSaveProviderKey(keyProvider, providerApiKey.trim());
+    await onSaveProviderKey(keyProvider, providerApiKey.trim(), undefined, rememberInKeyring);
     setProviderApiKey("");
   };
 
@@ -153,19 +164,6 @@ export const ConfigTab: React.FC<Props> = ({
     await onSaveCredentials(credPortal, credEmail.trim(), credPassword, undefined, rememberInKeyring);
     setCredEmail("");
     setCredPassword("");
-  };
-
-  const handleVaultSetupOrUnlock = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!vaultPassphrase) return;
-    if (vaultStatus.locked) {
-      await onUnlockVault(vaultPassphrase, rememberInKeyring);
-    } else {
-      await onSetupVault(vaultPassphrase, vaultCurrentPassphrase || undefined, rememberInKeyring);
-    }
-    setVaultPassphrase("");
-    setVaultCurrentPassphrase("");
-    setShowRotateVault(false);
   };
 
   const handlePortalSubmit = async (e: React.FormEvent) => {
@@ -203,141 +201,20 @@ export const ConfigTab: React.FC<Props> = ({
                 Master Passphrase + optional OS Keychain cache. Never sent to LLMs or synced online.
               </p>
             </div>
-            <span
-              className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
-                vaultStatus.locked
-                  ? "bg-rose-950 text-rose-300"
-                  : vaultStatus.unlocked
-                    ? "bg-emerald-950 text-emerald-300"
-                    : "bg-amber-950 text-amber-300"
-              }`}
-            >
-              {vaultStatus.locked
-                ? "LOCKED"
-                : vaultStatus.unlocked
-                  ? "ENCRYPTED & UNLOCKED"
-                  : "UNINITIALIZED"}
-            </span>
+            <VaultStatusBadge vaultStatus={vaultStatus} />
           </div>
 
           {/* Vault Passphrase Setup / Unlock / Lock Panel */}
-          <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 space-y-2.5">
-            {(!vaultStatus.initialized || vaultStatus.locked || showRotateVault) && (
-              <form onSubmit={handleVaultSetupOrUnlock} className="space-y-2.5">
-                <div className="font-semibold text-slate-200 flex items-center gap-1.5">
-                  {vaultStatus.locked ? (
-                    <>
-                      <Unlock className="h-3.5 w-3.5 text-amber-400" />
-                      Unlock Encrypted Vault (enter Master Passphrase)
-                    </>
-                  ) : vaultStatus.initialized ? (
-                    <>
-                      <Lock className="h-3.5 w-3.5 text-sky-400" />
-                      Rotate Master Passphrase
-                    </>
-                  ) : (
-                    <>
-                      <Lock className="h-3.5 w-3.5 text-emerald-400" />
-                      Set Master Passphrase &amp; Encrypt Local Credentials
-                      {vaultStatus.plaintext_legacy_count > 0 && (
-                        <span className="text-amber-300 font-normal">
-                          (auto-migrates {vaultStatus.plaintext_legacy_count} plaintext entry)
-                        </span>
-                      )}
-                    </>
-                  )}
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  {showRotateVault && vaultStatus.locked && (
-                    <input
-                      type="password"
-                      value={vaultCurrentPassphrase}
-                      onChange={(e) => setVaultCurrentPassphrase(e.target.value)}
-                      placeholder="Current passphrase"
-                      autoComplete="current-password"
-                      className="flex-1 min-w-[150px] rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-white"
-                    />
-                  )}
-                  <input
-                    type="password"
-                    value={vaultPassphrase}
-                    onChange={(e) => setVaultPassphrase(e.target.value)}
-                    placeholder={
-                      vaultStatus.locked ? "Enter Master Passphrase" : "New Master Passphrase (min 8 chars)"
-                    }
-                    autoComplete="new-password"
-                    className="flex-1 min-w-[180px] rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-white"
-                  />
-                  <button
-                    type="submit"
-                    disabled={busy || (!vaultStatus.locked && vaultPassphrase.length < 8) || !vaultPassphrase}
-                    className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
-                  >
-                    {vaultStatus.locked ? "Unlock Vault" : vaultStatus.initialized ? "Update Passphrase" : "Encrypt & Initialize"}
-                  </button>
-                  {showRotateVault && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowRotateVault(false);
-                        setVaultPassphrase("");
-                        setVaultCurrentPassphrase("");
-                      }}
-                      className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-slate-300 hover:bg-slate-800"
-                    >
-                      Cancel
-                    </button>
-                  )}
-                </div>
-                <label className="flex items-center gap-2 text-[11px] text-slate-400">
-                  <input
-                    type="checkbox"
-                    checked={rememberInKeyring}
-                    onChange={(e) => setRememberInKeyring(e.target.checked)}
-                    className="accent-indigo-500"
-                  />
-                  Cache wrapped unlock key in OS Keychain ({vaultStatus.keyring_available ? "available" : "unavailable on this OS"})
-                </label>
-              </form>
-            )}
-
-            {vaultStatus.initialized && vaultStatus.unlocked && !showRotateVault && (
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                <span className="text-slate-300">
-                  OS Keychain slot:{" "}
-                  <strong>{vaultStatus.keyring_slot_present ? "ACTIVE (zero-prompt unlock)" : "OFF (RAM-only passphrase)"}</strong>
-                </span>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => setShowRotateVault(true)}
-                    className="rounded border border-slate-700 px-2 py-1 text-slate-200 hover:bg-slate-800"
-                  >
-                    Change Passphrase
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => onLockVault(false)}
-                    className="rounded border border-amber-700/70 bg-amber-950/50 px-2 py-1 text-amber-200 hover:bg-amber-900/60"
-                  >
-                    Lock Session
-                  </button>
-                  {vaultStatus.keyring_slot_present && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => onLockVault(true)}
-                      className="rounded border border-rose-700/70 bg-rose-950/50 px-2 py-1 text-rose-200 hover:bg-rose-900/60"
-                    >
-                      Clear Keychain Cache
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
+          <VaultControlPanel
+            vaultStatus={vaultStatus}
+            busy={busy}
+            rememberInKeyring={rememberInKeyring}
+            onChangeRememberInKeyring={setRememberInKeyring}
+            onSetupVault={onSetupVault}
+            onUnlockVault={onUnlockVault}
+            onLockVault={onLockVault}
+            migrationSummary={migrationSummary}
+          />
 
           <form onSubmit={handleCredSubmit} className="space-y-3">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -896,60 +773,85 @@ export const ConfigTab: React.FC<Props> = ({
       </div>
 
       {/* AI Provider API Keys Vault */}
-      <form
-        onSubmit={handleProviderKeySubmit}
-        className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 text-xs space-y-4"
-      >
-        <div>
-          <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
-            <Cpu className="h-4 w-4 text-sky-400" /> AI Model Provider API Keys Vault
-          </h3>
-          <p className="mt-1 text-slate-400">
-            Saved locally to gitignored <code>.env</code> (<code>chmod 600</code>). Never committed or returned in API
-            responses — only <code>SET</code> / <code>NOT SET</code> and readiness are exposed.
-          </p>
+      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 text-xs space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
+              <Cpu className="h-4 w-4 text-sky-400" /> AI Model Provider API Keys Vault
+            </h3>
+            <p className="mt-1 text-slate-400">
+              Shared dual-slot AES-256-GCM vault (<code>{vaultStatus.vault_file}</code>, <code>chmod 600</code>): decrypted
+              lazily only at LLM request or verification time. Shell env vars override vault; local <code>.env</code> keys
+              auto-migrate into the vault on setup/unlock.
+            </p>
+          </div>
+          <VaultStatusBadge vaultStatus={vaultStatus} />
         </div>
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <label className="space-y-1">
-            <span className="text-slate-400">Provider</span>
-            <select
-              value={keyProvider}
-              onChange={(e) => setKeyProvider(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+        <VaultControlPanel
+          vaultStatus={vaultStatus}
+          busy={busy}
+          rememberInKeyring={rememberInKeyring}
+          onChangeRememberInKeyring={setRememberInKeyring}
+          onSetupVault={onSetupVault}
+          onUnlockVault={onUnlockVault}
+          onLockVault={onLockVault}
+          migrationSummary={migrationSummary}
+        />
+
+        <form onSubmit={handleProviderKeySubmit} className="space-y-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <label className="space-y-1">
+              <span className="text-slate-400">Provider</span>
+              <select
+                value={keyProvider}
+                onChange={(e) => setKeyProvider(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              >
+                {keyedProviders.map(([name, info]: [string, any]) => (
+                  <option key={name} value={name}>
+                    {name} ({info.key_env})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="space-y-1 sm:col-span-2">
+              <span className="text-slate-400">API Key</span>
+              <input
+                type="password"
+                value={providerApiKey}
+                onChange={(e) => setProviderApiKey(e.target.value)}
+                placeholder="sk-... / AIza..."
+                autoComplete="new-password"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="submit"
+              disabled={busy || vaultStatus.locked || !providerApiKey.trim()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
             >
-              {keyedProviders.map(([name, info]: [string, any]) => (
-                <option key={name} value={name}>
-                  {name} ({info.key_env})
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="space-y-1 sm:col-span-2">
-            <span className="text-slate-400">API Key</span>
-            <input
-              type="password"
-              value={providerApiKey}
-              onChange={(e) => setProviderApiKey(e.target.value)}
-              placeholder="sk-... / AIza..."
-              autoComplete="new-password"
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-            />
-          </label>
-        </div>
-
-        <button
-          type="submit"
-          disabled={busy || !providerApiKey.trim()}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
-        >
-          <Save className="h-3.5 w-3.5" /> Save API Key to .env
-        </button>
+              <Save className="h-3.5 w-3.5" /> Save API Key
+            </button>
+            {vaultStatus.locked && (
+              <span className="text-rose-300">Unlock the Encrypted Vault above to save or delete provider keys.</span>
+            )}
+            {!vaultStatus.initialized && (
+              <span className="text-amber-300">
+                Vault uninitialized — saving to local <code>.env</code> (<code>chmod 600</code>) until Master Passphrase is set.
+              </span>
+            )}
+          </div>
+        </form>
 
         <div className="grid grid-cols-1 gap-2 md:grid-cols-2 pt-1">
           {Object.entries(providerHealthMap)
             .filter(([name]) => name !== "mock")
             .map(([name, info]: [string, any]) => {
+              const isLocked = info.key_status === "LOCKED";
               const keySet = info.key_status === "SET";
               const isTesting = testingProvider === name;
               const testRes = providerTestResults[name];
@@ -959,14 +861,34 @@ export const ConfigTab: React.FC<Props> = ({
                     <div className="truncate">
                       <span className="font-semibold text-white">{name}</span>
                       <span className="ml-2 text-slate-400">{info.key_env || "local"}</span>
-                      {info.key_source === "shell_env" && (
-                        <span className="ml-1.5 rounded bg-amber-950/70 px-1.5 py-0.5 text-[10px] text-amber-300">
-                          shell_env
+                      {info.key_source && info.key_source !== "none" && (
+                        <span
+                          className={`ml-1.5 rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                            info.key_source === "encrypted_vault"
+                              ? "bg-emerald-950/70 text-emerald-300"
+                              : info.key_source === "encrypted_vault_locked"
+                                ? "bg-rose-950/70 text-rose-300"
+                                : info.key_source === "shell_env"
+                                  ? "bg-amber-950/70 text-amber-300"
+                                  : "bg-slate-800 text-slate-400"
+                          }`}
+                        >
+                          [{info.key_source}]
                         </span>
                       )}
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
-                      <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
+                      <span
+                        className={`rounded px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                          isLocked
+                            ? "bg-rose-950 text-rose-300"
+                            : keySet
+                              ? "bg-emerald-950 text-emerald-300"
+                              : info.key_status === "NOT_REQUIRED"
+                                ? "bg-slate-800 text-slate-300"
+                                : "bg-amber-950 text-amber-300"
+                        }`}
+                      >
                         {info.key_status}
                       </span>
                       <span
@@ -994,13 +916,15 @@ export const ConfigTab: React.FC<Props> = ({
                       >
                         {isTesting ? <Loader2 className="h-3 w-3 animate-spin" /> : "Verify"}
                       </button>
-                      {keySet && (
+                      {(keySet || isLocked) &&
+                        info.key_source !== "shell_env" &&
+                        info.key_source !== "hermes_env" && (
                         <button
                           type="button"
                           onClick={() => onDeleteProviderKey(name)}
-                          disabled={busy || isTesting}
-                          title={`Clear ${info.key_env} from .env`}
-                          className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-rose-400"
+                          disabled={busy || isTesting || vaultStatus.locked}
+                          title={`Clear ${name} API key from vault and .env`}
+                          className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-rose-400 disabled:opacity-40"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -1020,7 +944,7 @@ export const ConfigTab: React.FC<Props> = ({
               );
             })}
         </div>
-      </form>
+      </div>
 
       {/* Tier & Per-Stage Model Routing */}
       <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 text-xs space-y-3">

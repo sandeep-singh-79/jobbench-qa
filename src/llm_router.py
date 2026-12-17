@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from src.config import AppConfig, BudgetConfig, ProviderConfig, load_env_dict
+from src.config import AppConfig, BudgetConfig, ProviderConfig, resolve_provider_api_key
 from src.state_db import StateDB
 from src.telemetry_logger import get_subtask_logger
 
@@ -190,7 +190,7 @@ class LLMRouter:
         self.cfg = cfg
         self.db = db
         self.dry_run = cfg.app.dry_run if dry_run is None else dry_run
-        self.env = load_env_dict(env_path)
+        self.env_path = env_path
         self.http_caller = http_caller
         self.logger = get_subtask_logger(cfg.storage.log_file)
 
@@ -367,9 +367,10 @@ class LLMRouter:
                     job_id=job_id,
                 )
 
-            api_key = self.env.get(prov.key_env, "").strip() if prov.key_env else ""
+            api_key, key_source = resolve_provider_api_key(prov_name, self.cfg, env_path=self.env_path)
             if not api_key and not prov.allow_empty_key:
-                reason = f"missing env var {prov.key_env}"
+                is_locked = key_source == "encrypted_vault_locked"
+                reason = "encrypted vault is locked" if is_locked else f"missing key {prov.key_env}"
                 errors.append(f"{ref}: {reason}")
                 if self.db is not None:
                     self.db.log_telemetry(
@@ -379,7 +380,7 @@ class LLMRouter:
                         model=model_id,
                         input_tokens=0,
                         output_tokens=0,
-                        status="skipped_missing_key",
+                        status="skipped_vault_locked" if is_locked else "skipped_missing_key",
                         fallback_used=idx > 0,
                         fallback_from=primary_ref if idx > 0 else "",
                         error_reason=reason,

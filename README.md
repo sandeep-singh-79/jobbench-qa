@@ -82,7 +82,7 @@ python -m src.cli ui --dry-run
 
 - `config/config.example.yaml` defines reusable named profiles (`9router`, `anthropic`, `gemini`, `openai`, `openrouter`, `mock`).
 - **9Router (`http://localhost:20128/v1`):** Start 9Router locally; `python -m src.cli doctor --auto-wire` detects reachable models automatically.
-- **Tiered Failover:** `worker` tier handles scraping extraction, triage, CV generation, and sync; `advisor` tier (`frontier-advisor`) is consulted *only* on ATS multi-req collisions, borderline fit (`6.0–7.5/10`), or Loop 1 Red-Team failure (`< 7.0`). Any `429`, `5xx`, `401/403`, timeout, or missing `.env` key fails over automatically to the next provider and logs token telemetry in `data/state.db`.
+- **Tiered Failover:** `worker` tier handles scraping extraction, triage, CV generation, and sync; `advisor` tier (`frontier-advisor`) is consulted *only* on ATS multi-req collisions, borderline fit (`6.0–7.5/10`), or Loop 1 Red-Team failure (`< 7.0`). Any `429`, `5xx`, `401/403`, timeout, or missing/locked key fails over automatically to the next provider and logs token telemetry in `data/state.db`.
 
 ---
 
@@ -98,8 +98,12 @@ python -m src.cli ui --dry-run
 
 ## Google Workspace Setup
 
-- Authenticate `gdrive` and `gsheets` CLIs (or Google Workspace MCP).
-- Set `GDRIVE_MASTER_PROMPT_ID`, `GDRIVE_MASTER_CV_ID`, `GDRIVE_APPLICATIONS_FOLDER_ID`, `GSHEET_TRACKER_ID`, and `GSHEET_REPORTS_ID` in your gitignored `.env` (or leave blank to resolve by exact file title).
+- **Precondition Outside the Sandbox (Standalone OAuth Desktop, `backend: auto` or `api`):**
+  1. Initialize/unlock the encrypted vault (`config/credentials.local.enc`) in Tab 5 or `python -m src.cli vault setup`.
+  2. In [Google Cloud Console](https://console.cloud.google.com/), create a project, enable **Google Drive API** and **Google Sheets API**, set the OAuth consent screen to **External** (Testing) with your Gmail under **Test users**, and create an **OAuth client ID → Desktop app** (`client_secret_*.json`).
+  3. Connect in Tab 5 (**Google Drive & Sheets Connection → Connect Google Account**) or run `python -m src.cli google-auth --client-secret-file ~/Downloads/client_secret.json --backend api` (stores refresh token encrypted in `config/credentials.local.enc`).
+- **Inside Antigravity Sandbox (`backend: cli`):** Authenticate `gdrive` and `gsheets` CLI shims when running inside an agent environment.
+- **Target IDs:** Optionally set `GDRIVE_MASTER_PROMPT_ID`, `GDRIVE_MASTER_CV_ID`, `GDRIVE_APPLICATIONS_FOLDER_ID`, `GSHEET_TRACKER_ID`, and `GSHEET_REPORTS_ID` in your gitignored `.env` (or leave blank to resolve by exact file title).
 
 ---
 

@@ -38,6 +38,16 @@ const INITIAL_STAGES: Record<StageKey, StageStatus> = {
   prefill: "idle",
 };
 
+function formatVaultToast(prefix: string, res: any): string {
+  const migPortals = res?.vault_status?.migrated_legacy_count ?? 0;
+  const migProviders = res?.vault_status?.migrated_provider_count ?? 0;
+  const parts = [
+    migPortals ? `${migPortals} portal entry` : "",
+    migProviders ? `${migProviders} .env API key` : "",
+  ].filter(Boolean);
+  return `${prefix}${parts.length ? ` (migrated ${parts.join(" & ")})` : ""}.`;
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState(0);
   const [dashboard, setDashboard] = useState<any>(null);
@@ -553,13 +563,13 @@ export default function App() {
             onSetupVault={(passphrase, currentPassphrase, rememberInKeyring) =>
               runAction(async () => {
                 const res = await api.setupVault(passphrase, currentPassphrase, rememberInKeyring);
-                const mig = res?.vault_status?.migrated_legacy_count ?? 0;
-                return `Encrypted vault ready${mig ? ` (migrated ${mig} legacy plaintext portal entry)` : ""}.`;
+                return formatVaultToast("Encrypted vault ready", res);
               }, "Encrypted vault configured.")
             }
             onUnlockVault={(passphrase, rememberInKeyring) =>
               runAction(async () => {
-                await api.unlockVault(passphrase, rememberInKeyring);
+                const res = await api.unlockVault(passphrase, rememberInKeyring);
+                return formatVaultToast("Encrypted vault unlocked", res);
               }, "Encrypted vault unlocked.")
             }
             onLockVault={(clearKeyringSlot) =>
@@ -580,15 +590,19 @@ export default function App() {
                 await api.deleteCredentials(portal);
               }, `Cleared local credentials for ${portal}.`)
             }
-            onSaveProviderKey={(provider, apiKey) =>
+            onSaveProviderKey={(provider, apiKey, passphrase, rememberInKeyring) =>
               runAction(async () => {
-                await api.saveProviderKey(provider, apiKey);
-              }, `Saved API key for ${provider} in local .env (chmod 600).`)
+                const res = await api.saveProviderKey(provider, apiKey, passphrase, rememberInKeyring);
+                const target = res?.stored_in || "credentials.local.enc";
+                return target === ".env"
+                  ? `Saved API key for ${provider} in local .env (chmod 600).`
+                  : `Saved API key for ${provider} in encrypted vault (${target}).`;
+              }, `Saved API key for ${provider}.`)
             }
             onDeleteProviderKey={(provider) =>
               runAction(async () => {
                 await api.deleteProviderKey(provider);
-              }, `Cleared API key for ${provider} from local .env.`)
+              }, `Cleared API key for ${provider} from encrypted vault and local .env.`)
             }
             onTestProviderKey={async (provider) => {
               let result: any = null;

@@ -77,3 +77,54 @@ def test_all_providers_fail_raises(tmp_path: Path):
         assert False, "Expected AllProvidersFailedError"
     except AllProvidersFailedError as exc:
         assert "All configured providers failed" in str(exc)
+
+
+def test_router_decrypts_vault_provider_keys_lazily_and_respects_lock(tmp_path: Path, monkeypatch):
+    from src import vault
+    from src.vault import lock_vault, setup_or_rotate_vault, upsert_vault_provider_key
+
+    fake_kr: dict[tuple[str, str], str] = {}
+    monkeypatch.setattr(vault, "_keyring_backend_ready", lambda: True)
+    monkeypatch.setattr(vault.keyring, "get_password", lambda s, a: fake_kr.get((s, a)))
+    monkeypatch.setattr(vault.keyring, "set_password", lambda s, a, v: fake_kr.__setitem__((s, a), v))
+    monkeypatch.setattr(vault.keyring, "delete_password", lambda s, a: fake_kr.pop((s, a), None))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    for env_name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "NINE_ROUTER_API_KEY"):
+        monkeypatch.delenv(env_name, raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+    cfg = load_config(EXAMPLE_CONFIG_PATH, env_path=env_file)
+    cfg.storage.credentials_file = str(tmp_path / "credentials.local.yaml")
+    cfg.storage.vault_file = str(tmp_path / "credentials.local.enc")
+    cfg.tiers["worker"].primary = "openrouter/anthropic/claude-sonnet-4-6"
+    cfg.tiers["worker"].fallback_chain = []
+    cfg.steps["generate"].primary = "openrouter/anthropic/claude-sonnet-4-6"
+    cfg.steps["generate"].fallback_chain = []
+
+    setup_or_rotate_vault(cfg, "RouterVault!2026", remember_in_keyring=False, env_path=env_file)
+    upsert_vault_provider_key(cfg, "openrouter", "sk-or-vault-secret-777")
+
+    seen_keys: list[str] = []
+
+    def fake_caller(prov_name, prov, model_id, messages, max_tokens, temperature, api_key):
+        seen_keys.append(api_key)
+        return '{"ok": true}', 20, 10
+
+    db = StateDB(tmp_path / "router_vault.db")
+    router = LLMRouter(cfg, db=db, dry_run=False, env_path=env_file, http_caller=fake_caller)
+
+    res = router.complete("generate", [{"role": "user", "content": "hello"}])
+    assert res.provider == "openrouter"
+    assert seen_keys == ["sk-or-vault-secret-777"]
+    assert "sk-or-vault-secret-777" not in str(res)
+    assert "sk-or-vault-secret-777" not in str(db.get_telemetry_summary())
+
+    # Locking the vault immediately prevents the SAME router instance from decrypting the key
+    lock_vault(cfg, clear_keyring_slot=True)
+    try:
+        router.complete("generate", [{"role": "user", "content": "hello again"}])
+        assert False, "Expected AllProvidersFailedError when vault is locked"
+    except AllProvidersFailedError as exc:
+        assert "sk-or-vault-secret-777" not in str(exc)
+        assert "locked" in str(exc).lower()

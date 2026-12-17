@@ -136,7 +136,7 @@ def create_app(
             name
             for name, st in creds.items()
             if (name in ctx.cfg.portals and ctx.cfg.portals[name].auth_mode != "public")
-            and (st["email_status"] != "SET" or st["password_status"] != "SET")
+            and "NOT SET" in (st["email_status"], st["password_status"])
         ]
         lookback_hours, window_label = compute_daily_lookback_hours(ctx.cfg.app.timezone)
         return {
@@ -157,7 +157,10 @@ def create_app(
                 "ego_lite_ready": EgoLiteScraper.is_available(),
                 "portals_count": len(ctx.cfg.portals),
                 "credentials_set_count": sum(
-                    1 for st in creds.values() if st["email_status"] == "SET" and st["password_status"] == "SET"
+                    1
+                    for st in creds.values()
+                    if (st["email_status"], st["password_status"])
+                    in (("SET", "SET"), ("LOCKED", "LOCKED"))
                 ),
                 "missing_auth_portals": missing_creds,
             },
@@ -536,15 +539,19 @@ def create_app(
         target = config_path or DEFAULT_CONFIG_PATH
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
-        return redact_config_for_ui(cfg)
+        return redact_config_for_ui(cfg, env_path=env_path_override)
+
+    def _vault_payload(cfg: Any, vault_status: dict[str, Any] | None = None) -> dict[str, Any]:
+        return {
+            "vault_status": vault_status if vault_status is not None else get_vault_status(cfg, env_path=env_path_override),
+            "portal_credentials": check_portal_credentials_status(cfg, env_path=env_path_override),
+            "provider_health": check_provider_health(cfg, env_path=env_path_override),
+        }
 
     @app.get("/api/vault/status")
     def api_vault_status() -> dict[str, Any]:
         ctx = get_ctx()
-        return {
-            "vault_status": get_vault_status(ctx.cfg),
-            "portal_credentials": check_portal_credentials_status(ctx.cfg),
-        }
+        return _vault_payload(ctx.cfg)
 
     @app.post("/api/vault/setup")
     def api_vault_setup(req: VaultSetupRequest) -> dict[str, Any]:
@@ -555,15 +562,13 @@ def create_app(
                 req.passphrase,
                 current_passphrase=req.current_passphrase,
                 remember_in_keyring=req.remember_in_keyring,
+                env_path=env_path_override,
             )
         except VaultLockedError as exc:
             raise HTTPException(status_code=423, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {
-            "vault_status": status,
-            "portal_credentials": check_portal_credentials_status(ctx.cfg),
-        }
+        return _vault_payload(ctx.cfg, vault_status=status)
 
     @app.post("/api/vault/unlock")
     def api_vault_unlock(req: VaultUnlockRequest) -> dict[str, Any]:
@@ -573,15 +578,13 @@ def create_app(
                 ctx.cfg,
                 req.passphrase,
                 remember_in_keyring=req.remember_in_keyring,
+                env_path=env_path_override,
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {
-            "vault_status": status,
-            "portal_credentials": check_portal_credentials_status(ctx.cfg),
-        }
+        return _vault_payload(ctx.cfg, vault_status=status)
 
     @app.post("/api/vault/lock")
     def api_vault_lock(req: VaultLockRequest | None = None) -> dict[str, Any]:
@@ -589,11 +592,9 @@ def create_app(
         status = lock_vault(
             ctx.cfg,
             clear_keyring_slot=bool(req.clear_keyring_slot) if req else False,
+            env_path=env_path_override,
         )
-        return {
-            "vault_status": status,
-            "portal_credentials": check_portal_credentials_status(ctx.cfg),
-        }
+        return _vault_payload(ctx.cfg, vault_status=status)
 
     @app.put("/api/credentials")
     def api_save_credentials(req: PortalCredentialsRequest) -> dict[str, Any]:
@@ -616,8 +617,7 @@ def create_app(
             "status": "saved",
             "portal": req.portal.strip().lower(),
             "stored_in": cred_path.name,
-            "vault_status": get_vault_status(ctx.cfg),
-            "portal_credentials": check_portal_credentials_status(ctx.cfg),
+            **_vault_payload(ctx.cfg),
         }
 
     @app.delete("/api/credentials/{portal_name}")
@@ -630,8 +630,7 @@ def create_app(
         return {
             "deleted": deleted,
             "portal": portal_name,
-            "vault_status": get_vault_status(ctx.cfg),
-            "portal_credentials": check_portal_credentials_status(ctx.cfg),
+            **_vault_payload(ctx.cfg),
         }
 
     @app.post("/api/credentials/{portal_name}/test")
@@ -679,7 +678,7 @@ def create_app(
         return {
             "status": "saved",
             "portal": slug,
-            "config": redact_config_for_ui(updated_cfg),
+            "config": redact_config_for_ui(updated_cfg, env_path=env_path_override),
         }
 
     @app.delete("/api/portals/{portal_name}")
@@ -693,33 +692,45 @@ def create_app(
         return {
             "deleted": True,
             "portal": portal_name,
-            "config": redact_config_for_ui(ctx.cfg),
+            "config": redact_config_for_ui(ctx.cfg, env_path=env_path_override),
         }
 
     @app.put("/api/providers/keys")
     def api_save_provider_key(req: ProviderKeyRequest) -> dict[str, Any]:
         ctx = get_ctx()
         try:
-            key_env, env_file = save_provider_api_key(req.provider, req.api_key, ctx.cfg, env_path=env_path_override)
+            key_env, env_file = save_provider_api_key(
+                req.provider,
+                req.api_key,
+                ctx.cfg,
+                passphrase=req.passphrase,
+                remember_in_keyring=req.remember_in_keyring,
+                env_path=env_path_override,
+            )
+        except VaultLockedError as exc:
+            raise HTTPException(status_code=423, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        # Never echo API key back in HTTP response
+        # Never echo API key or passphrase back in HTTP response
         return {
             "status": "saved",
             "provider": req.provider.strip().lower(),
             "key_env": key_env,
             "stored_in": env_file.name,
-            "provider_health": check_provider_health(ctx.cfg, env_path=env_path_override),
+            **_vault_payload(ctx.cfg),
         }
 
     @app.delete("/api/providers/keys/{provider_name}")
     def api_delete_provider_key(provider_name: str) -> dict[str, Any]:
         ctx = get_ctx()
-        deleted = delete_provider_api_key(provider_name, ctx.cfg, env_path=env_path_override)
+        try:
+            deleted = delete_provider_api_key(provider_name, ctx.cfg, env_path=env_path_override)
+        except VaultLockedError as exc:
+            raise HTTPException(status_code=423, detail=str(exc)) from exc
         return {
             "deleted": deleted,
             "provider": provider_name,
-            "provider_health": check_provider_health(ctx.cfg, env_path=env_path_override),
+            **_vault_payload(ctx.cfg),
         }
 
     @app.post("/api/providers/{provider_name}/test")

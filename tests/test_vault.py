@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import stat
 from pathlib import Path
@@ -19,10 +20,15 @@ from src.config import (
 from src.vault import (
     _SESSION_DEKS,
     VaultLockedError,
+    delete_vault_provider_key,
+    get_vault_portals,
+    get_vault_provider_index,
+    get_vault_provider_key,
     get_vault_status,
     lock_vault,
     setup_or_rotate_vault,
     unlock_vault,
+    upsert_vault_provider_key,
 )
 from src.web.app import create_app
 
@@ -150,3 +156,187 @@ def test_vault_web_api_setup_unlock_and_locked_guards(tmp_path: Path, monkeypatc
     )
     assert good_unlock.status_code == 200
     assert good_unlock.json()["portal_credentials"]["linkedin"]["password_status"] == "SET"
+
+
+def test_vault_provider_key_crud_roundtrip(tmp_path: Path, monkeypatch) -> None:
+    from src import vault
+
+    fake_kr: dict[tuple[str, str], str] = {}
+    monkeypatch.setattr(vault, "_keyring_backend_ready", lambda: True)
+    monkeypatch.setattr(vault.keyring, "get_password", lambda s, a: fake_kr.get((s, a)))
+    monkeypatch.setattr(vault.keyring, "set_password", lambda s, a, v: fake_kr.__setitem__((s, a), v))
+    monkeypatch.setattr(vault.keyring, "delete_password", lambda s, a: fake_kr.pop((s, a), None))
+
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.storage.credentials_file = str(tmp_path / "credentials.local.yaml")
+    cfg.storage.vault_file = str(tmp_path / "credentials.local.enc")
+    vault_path = Path(cfg.storage.vault_file)
+
+    # 1. Initialize vault
+    st = setup_or_rotate_vault(cfg, "StrongPassphrase!99", remember_in_keyring=True)
+    assert st["initialized"] is True
+
+    # 2. Upsert provider key
+    result_path = upsert_vault_provider_key(cfg, "anthropic", "sk-test-api-key-12345")
+    assert result_path == vault_path
+
+    # 3. Verify key is retrievable
+    key = get_vault_provider_key(cfg, "anthropic")
+    assert key == "sk-test-api-key-12345"
+
+    # 4. Verify raw vault file does not contain the key
+    vault_text = vault_path.read_text(encoding="utf-8")
+    assert "sk-test-api-key-12345" not in vault_text
+
+    # 5. Delete provider key
+    deleted = delete_vault_provider_key(cfg, "anthropic")
+    assert deleted is True
+
+    # 6. Verify key is gone
+    assert get_vault_provider_key(cfg, "anthropic") is None
+
+
+def test_vault_provider_key_requires_unlocked_vault(tmp_path: Path, monkeypatch) -> None:
+    from src import vault
+
+    fake_kr: dict[tuple[str, str], str] = {}
+    monkeypatch.setattr(vault, "_keyring_backend_ready", lambda: True)
+    monkeypatch.setattr(vault.keyring, "get_password", lambda s, a: fake_kr.get((s, a)))
+    monkeypatch.setattr(vault.keyring, "set_password", lambda s, a, v: fake_kr.__setitem__((s, a), v))
+    monkeypatch.setattr(vault.keyring, "delete_password", lambda s, a: fake_kr.pop((s, a), None))
+
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.storage.credentials_file = str(tmp_path / "credentials.local.yaml")
+    cfg.storage.vault_file = str(tmp_path / "credentials.local.enc")
+
+    # Initialize vault
+    setup_or_rotate_vault(cfg, "StrongPassphrase!99", remember_in_keyring=True)
+
+    # Lock the vault
+    lock_vault(cfg)
+
+    # Test that upsert raises VaultLockedError
+    try:
+        upsert_vault_provider_key(cfg, "anthropic", "sk-test-key")
+        raise AssertionError("Expected VaultLockedError")
+    except VaultLockedError:
+        pass
+
+    # Test that delete raises VaultLockedError
+    try:
+        delete_vault_provider_key(cfg, "anthropic")
+        raise AssertionError("Expected VaultLockedError")
+    except VaultLockedError:
+        pass
+
+    # Test that get raises VaultLockedError
+    try:
+        get_vault_provider_key(cfg, "anthropic")
+        raise AssertionError("Expected VaultLockedError")
+    except VaultLockedError:
+        pass
+
+
+def test_vault_provider_index_and_legacy_dotenv_migration(tmp_path: Path, monkeypatch) -> None:
+    import json
+    from src import vault
+
+    fake_kr: dict[tuple[str, str], str] = {}
+    monkeypatch.setattr(vault, "_keyring_backend_ready", lambda: True)
+    monkeypatch.setattr(vault.keyring, "get_password", lambda s, a: fake_kr.get((s, a)))
+    monkeypatch.setattr(vault.keyring, "set_password", lambda s, a, v: fake_kr.__setitem__((s, a), v))
+    monkeypatch.setattr(vault.keyring, "delete_password", lambda s, a: fake_kr.pop((s, a), None))
+
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.storage.credentials_file = str(tmp_path / "credentials.local.yaml")
+    cfg.storage.vault_file = str(tmp_path / "credentials.local.enc")
+    vault_path = Path(cfg.storage.vault_file)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "# Keep comments\n"
+        "GSHEET_TRACKER_ID=keep-me\n"
+        "ANTHROPIC_API_KEY=sk-ant-legacy-123\n"
+        "OPENAI_API_KEY=sk-openai-legacy-456\n",
+        encoding="utf-8",
+    )
+    os.chmod(env_file, 0o600)
+
+    pre_status = get_vault_status(cfg, env_path=env_file)
+    assert pre_status["plaintext_provider_key_count"] == 2
+
+    st = setup_or_rotate_vault(cfg, "StrongPassphrase!99", remember_in_keyring=True, env_path=env_file)
+    assert st["migrated_provider_count"] == 2
+    assert st["provider_key_count"] == 2
+    assert st["plaintext_provider_key_count"] == 0
+    assert get_vault_provider_index(cfg) == ["anthropic", "openai"]
+    assert get_vault_provider_key(cfg, "anthropic") == "sk-ant-legacy-123"
+    assert get_vault_provider_key(cfg, "openai") == "sk-openai-legacy-456"
+
+    # Secrets removed from .env, unrelated entries and permissions preserved
+    env_after = env_file.read_text(encoding="utf-8")
+    assert "# Keep comments" in env_after
+    assert "GSHEET_TRACKER_ID=keep-me" in env_after
+    assert "ANTHROPIC_API_KEY" not in env_after
+    assert "OPENAI_API_KEY" not in env_after
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+    # Envelope exposes index but not values
+    raw_env = json.loads(vault_path.read_text(encoding="utf-8"))
+    assert raw_env["provider_index"] == ["anthropic", "openai"]
+    assert "sk-ant-legacy-123" not in vault_path.read_text(encoding="utf-8")
+
+    # Lock preserves provider_key_count and index via envelope metadata
+    locked = lock_vault(cfg)
+    assert locked["locked"] is True
+    assert locked["provider_key_count"] == 2
+    assert get_vault_provider_index(cfg) == ["anthropic", "openai"]
+
+    # Adding another plaintext key and unlocking auto-migrates without overwriting existing vault keys
+    env_file.write_text(
+        env_after + "ANTHROPIC_API_KEY=stale-should-not-overwrite\nGEMINI_API_KEY=gem-late-789\n",
+        encoding="utf-8",
+    )
+    unlocked = unlock_vault(cfg, "StrongPassphrase!99", env_path=env_file)
+    assert unlocked["unlocked"] is True
+    assert unlocked["provider_key_count"] == 3
+    assert get_vault_provider_key(cfg, "anthropic") == "sk-ant-legacy-123"
+    assert get_vault_provider_key(cfg, "gemini") == "gem-late-789"
+    assert "GEMINI_API_KEY" not in env_file.read_text(encoding="utf-8")
+    assert "ANTHROPIC_API_KEY" not in env_file.read_text(encoding="utf-8")
+
+    # Lock then rotate via setup_or_rotate_vault must leave session unlocked
+    lock_vault(cfg)
+    rotated = setup_or_rotate_vault(cfg, "RotatedPass!99", current_passphrase="StrongPassphrase!99", env_path=env_file)
+    assert rotated["unlocked"] is True
+    assert get_vault_provider_key(cfg, "gemini") == "gem-late-789"
+
+
+def test_vault_without_provider_map_remains_readable(tmp_path: Path, monkeypatch) -> None:
+    import json
+    from src import vault
+
+    fake_kr: dict[tuple[str, str], str] = {}
+    monkeypatch.setattr(vault, "_keyring_backend_ready", lambda: True)
+    monkeypatch.setattr(vault.keyring, "get_password", lambda s, a: fake_kr.get((s, a)))
+    monkeypatch.setattr(vault.keyring, "set_password", lambda s, a, v: fake_kr.__setitem__((s, a), v))
+    monkeypatch.setattr(vault.keyring, "delete_password", lambda s, a: fake_kr.pop((s, a), None))
+
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.storage.credentials_file = str(tmp_path / "credentials.local.yaml")
+    cfg.storage.vault_file = str(tmp_path / "credentials.local.enc")
+    vault_path = Path(cfg.storage.vault_file)
+
+    setup_or_rotate_vault(cfg, "LegacySchema!99", remember_in_keyring=False)
+    # Rewrite payload without 'providers' and remove 'provider_index' to simulate pre-provider v2 vault
+    env = json.loads(vault_path.read_text(encoding="utf-8"))
+    dek = _SESSION_DEKS[vault_path.resolve()]
+    env.pop("provider_index", None)
+    env["payload"] = vault._encrypt_payload(dek, {"linkedin": {"email": "a@b.com", "password": "pw"}})
+    vault_path.write_text(json.dumps(env), encoding="utf-8")
+
+    assert get_vault_provider_key(cfg, "anthropic") is None
+    assert get_vault_provider_index(cfg) == []
+    assert get_vault_portals(cfg)["linkedin"]["email"] == "a@b.com"
+    upsert_vault_provider_key(cfg, "anthropic", "sk-new-after-upgrade")
+    assert get_vault_provider_key(cfg, "anthropic") == "sk-new-after-upgrade"
+    assert get_vault_provider_index(cfg) == ["anthropic"]
