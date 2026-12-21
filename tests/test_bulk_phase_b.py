@@ -179,7 +179,11 @@ def test_bulk_phase_b_cancel_stops_after_current_job(tmp_path: Path, monkeypatch
 
 def test_bulk_phase_b_web_api_202_poll_and_validation(tmp_path: Path) -> None:
     cfg_copy = tmp_path / "config.yaml"
-    shutil.copy(EXAMPLE_CONFIG_PATH, cfg_copy)
+    raw = EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8").replace(
+        'staging_dir: "staging"',
+        f'staging_dir: "{tmp_path / "staging"}"',
+    )
+    cfg_copy.write_text(raw, encoding="utf-8")
     db_path = tmp_path / "api_bulk.db"
     env_file = tmp_path / ".env"
     env_file.write_text("", encoding="utf-8")

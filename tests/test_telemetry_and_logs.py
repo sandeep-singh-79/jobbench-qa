@@ -61,9 +61,10 @@ def test_telemetry_and_budget_endpoints_and_export(tmp_path: Path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     cfg_copy = tmp_path / "config.yaml"
     log_file = tmp_path / "events.jsonl"
-    raw = EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8").replace(
-        'log_file: "data/logs/events.jsonl"',
-        f'log_file: "{log_file}"',
+    raw = (
+        EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8")
+        .replace('log_file: "data/logs/events.jsonl"', f'log_file: "{log_file}"')
+        .replace('staging_dir: "staging"', f'staging_dir: "{tmp_path / "staging"}"')
     )
     cfg_copy.write_text(raw, encoding="utf-8")
 

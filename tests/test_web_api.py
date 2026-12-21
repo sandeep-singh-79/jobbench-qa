@@ -15,7 +15,11 @@ from src.web.app import create_app
 def test_web_api_full_stage_flow(tmp_path: Path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     cfg_copy = tmp_path / "config.yaml"
-    shutil.copy(EXAMPLE_CONFIG_PATH, cfg_copy)
+    raw = EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8").replace(
+        'staging_dir: "staging"',
+        f'staging_dir: "{tmp_path / "staging"}"',
+    )
+    cfg_copy.write_text(raw, encoding="utf-8")
     app = create_app(
         config_path=cfg_copy,
         dry_run=True,
@@ -356,7 +360,11 @@ def test_9router_key_probe_checks_chat_completions_auth(tmp_path: Path, monkeypa
 
 def test_fetch_live_jd_endpoint_updates_job_details(tmp_path: Path):
     cfg_copy = tmp_path / "config.yaml"
-    shutil.copy(EXAMPLE_CONFIG_PATH, cfg_copy)
+    raw = EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8").replace(
+        'staging_dir: "staging"',
+        f'staging_dir: "{tmp_path / "staging"}"',
+    )
+    cfg_copy.write_text(raw, encoding="utf-8")
     app = create_app(
         config_path=cfg_copy,
         dry_run=True,
@@ -448,7 +456,11 @@ def test_batch_discover_log_reports_and_daily_scan(tmp_path: Path):
     assert compute_daily_lookback_hours("Asia/Kolkata", tuesday_dt)[0] == 48
 
     cfg_copy = tmp_path / "config.yaml"
-    shutil.copy(EXAMPLE_CONFIG_PATH, cfg_copy)
+    raw = EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8").replace(
+        'staging_dir: "staging"',
+        f'staging_dir: "{tmp_path / "staging"}"',
+    )
+    cfg_copy.write_text(raw, encoding="utf-8")
     app = create_app(
         config_path=cfg_copy,
         dry_run=True,

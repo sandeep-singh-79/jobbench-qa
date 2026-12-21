@@ -123,7 +123,11 @@ def test_sqlite_migrates_legacy_telemetry_table(tmp_path: Path):
 
 def test_web_api_budget_dashboard_and_update(tmp_path: Path):
     cfg_copy = tmp_path / "config.yaml"
-    shutil.copy(EXAMPLE_CONFIG_PATH, cfg_copy)
+    raw = EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8").replace(
+        'staging_dir: "staging"',
+        f'staging_dir: "{tmp_path / "staging"}"',
+    )
+    cfg_copy.write_text(raw, encoding="utf-8")
     app = create_app(config_path=cfg_copy, dry_run=True, db_path_override=tmp_path / "web_budget.db")
     client = TestClient(app)
 
