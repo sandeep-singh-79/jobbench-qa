@@ -967,9 +967,29 @@ export const DiscoveryTab: React.FC<Props> = ({
                           </a>
                           <button
                             type="button"
-                            disabled={busy}
+                            disabled={
+                              busy ||
+                              [
+                                "discarded",
+                                "applied",
+                                "synced",
+                                "ready_to_sync",
+                                "prefilled_awaiting_submit",
+                              ].includes(job.status)
+                            }
+                            title={
+                              [
+                                "discarded",
+                                "applied",
+                                "synced",
+                                "ready_to_sync",
+                                "prefilled_awaiting_submit",
+                              ].includes(job.status)
+                                ? "Fetch Live JD is disabled on discarded and post-application jobs"
+                                : "Fetch live JD from portal URL"
+                            }
                             onClick={() => onFetchJd(job.id)}
-                            className="inline-flex items-center gap-1 rounded border border-indigo-700/70 bg-indigo-950/70 px-2.5 py-1 text-[11px] font-medium text-indigo-200 hover:bg-indigo-900/70 disabled:opacity-50"
+                            className="inline-flex items-center gap-1 rounded border border-indigo-700/70 bg-indigo-950/70 px-2.5 py-1 text-[11px] font-medium text-indigo-200 hover:bg-indigo-900/70 disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <RefreshCw className="h-3 w-3" /> Fetch Live JD
                           </button>

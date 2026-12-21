@@ -84,6 +84,18 @@ This guide walks through first-time setup, daily operations in the Web Dashboard
 
 ### Tab 2 — `Phase B1: CV & Cover Letter Studio`
 1. Use the searchable job autocomplete selector (by `#ID`, company, title, or status) and verify or override its **Role Archetype** (`Test Architect / QA Modernization`, `QA Delivery Lead / Manager`, `AI & Quality Intelligence Architect`, `Senior / Principal SDET`, `Mobile/API QA Lead`).
+
+   **Role Archetype Ready-Reckoner** (also applies to the per-job dropdown in **Batch B1 + B2**):
+
+   | Pick this Archetype | When the JD emphasizes… |
+   |---|---|
+   | `Test Architect / QA Modernization` | Enterprise test strategy, framework/CI transformation, QE governance, shift-left/modernization |
+   | `AI & Quality Intelligence Architect` | Agentic/AI-assisted testing, LLM evals, self-healing automation, quality intelligence/metrics |
+   | `QA Delivery Lead / Manager` | People/team leadership, release sign-off, stakeholder/client delivery, sprint & QA ops |
+   | `Senior / Principal SDET` | Hands-on coding, Playwright/Selenium/framework engineering, CI/CD pipelines, deep IC automation |
+   | `Mobile/API QA Lead` | iOS/Android (Appium/XCUITest/Espresso), REST/GraphQL contract & backend API testing |
+
+   *Quick rule:* Match the top 2–3 requirements in the JD title + summary (management/delivery → `QA Delivery Lead / Manager`; hands-on code → `Senior / Principal SDET`; AI/LLM/agentic → `AI & Quality Intelligence Architect`; org-wide strategy → `Test Architect / QA Modernization`; mobile/API-heavy → `Mobile/API QA Lead`).
 2. When `google_drive.drive_native: true` is set, the system checks `modifiedTime` on Google Drive and fetches your latest `Master CV` automatically into `data/.drive_cache/` without manual downloads.
 3. Click **Generate / Regenerate (Staging + Drive)** (or run CLI):
    ```bash

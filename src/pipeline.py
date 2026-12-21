@@ -118,12 +118,25 @@ def _scrape_url_with_fallback(
     if driver == "ego-lite":
         return EgoLiteScraper(cfg, dry_run=dry_run).scrape_job(url=url, portal=portal)
     try:
-        return Bs4Scraper().scrape_job(
+        bs4_job = Bs4Scraper().scrape_job(
             url_or_path=url,
             portal=portal,
             fallback_company=company,
             fallback_title=title,
         )
+        is_thin = (
+            len((bs4_job.jd_text or "").strip()) < 200
+            or "Thin/JS-Gated" in (bs4_job.verification_status or "")
+        )
+        if not is_thin:
+            return bs4_job
+        try:
+            ego_job = EgoLiteScraper(cfg, dry_run=dry_run).scrape_job(url=url, portal=portal)
+            if len((ego_job.jd_text or "").strip()) > len((bs4_job.jd_text or "").strip()):
+                return ego_job
+        except (httpx.HTTPError, RuntimeError, ValueError):
+            pass
+        return bs4_job
     except (httpx.HTTPError, RuntimeError):
         return EgoLiteScraper(cfg, dry_run=dry_run).scrape_job(url=url, portal=portal)
 

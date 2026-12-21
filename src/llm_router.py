@@ -489,6 +489,7 @@ class LLMRouter:
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": temperature,
+            "stream": False,
         }
         with httpx.Client(timeout=prov.timeout_seconds) as client:
             resp = client.post(url, headers=headers, json=body)
@@ -499,7 +500,11 @@ class LLMRouter:
                     response=resp,
                 )
             resp.raise_for_status()
-            data = resp.json()
+            try:
+                data = resp.json()
+            except json.JSONDecodeError:
+                # Some gateways append `data: [DONE]` even on non-streaming JSON responses.
+                data, _ = json.JSONDecoder().raw_decode(resp.text.lstrip())
         text = (data["choices"][0]["message"].get("content") or "").strip()
         if not text:
             raise ValueError(f"Empty response content from {prov.label} ({model_id})")
