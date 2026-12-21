@@ -367,7 +367,11 @@ export default function App() {
                 runAction(
                   async () => {
                     const res = await api.pullFromDrive();
-                    return `Pulled ${res.imported ?? 0} new / ${res.updated ?? 0} updated jobs from Google Drive.`;
+                    const extras: string[] = [];
+                    if (res.artifacts_synced) extras.push(`${res.artifacts_synced} doc folders staged`);
+                    if (res.merged_duplicates) extras.push(`${res.merged_duplicates} duplicates merged`);
+                    const suffix = extras.length ? ` (${extras.join(", ")})` : "";
+                    return `Pulled ${res.imported ?? 0} new / ${res.updated ?? 0} updated jobs from Google Drive${suffix}.`;
                   },
                   "Pulled historical data from Google Drive.",
                   "sync",
@@ -476,7 +480,11 @@ export default function App() {
               runAction(
                 async () => {
                   const res = await api.pullFromDrive();
-                  return `Pulled ${res.imported ?? 0} new / ${res.updated ?? 0} updated jobs from Google Sheets.`;
+                  const extras: string[] = [];
+                  if (res.artifacts_synced) extras.push(`${res.artifacts_synced} doc folders staged`);
+                  if (res.merged_duplicates) extras.push(`${res.merged_duplicates} duplicates merged`);
+                  const suffix = extras.length ? ` (${extras.join(", ")})` : "";
+                  return `Pulled ${res.imported ?? 0} new / ${res.updated ?? 0} updated jobs from Google Sheets${suffix}.`;
                 },
                 "Pulled latest Google Sheets data.",
                 "sync",

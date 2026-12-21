@@ -1420,13 +1420,110 @@ def _extract_portal_and_url(portal_raw: str, url_raw: str = "") -> tuple[str, st
     return (portal_clean[:64] or "direct_ats"), url
 
 
+def _sync_missing_drive_artifacts(
+    cfg: AppConfig,
+    db: StateDB,
+    drive: GoogleDriveClient,
+    max_remote_downloads: int = 12,
+) -> int:
+    """Bulk-fetch missing CV/Cover Letter/Audit files from Drive job_applications/ into staging/."""
+    if drive.dry_run or not cfg.google_drive.drive_native:
+        return 0
+    staging_root = resolve_path(cfg.storage.staging_dir)
+    candidates: list[dict[str, Any]] = []
+    for job in db.list_jobs(limit=1000):
+        if job.get("status") == "discarded":
+            continue
+        cv_rel = str(job.get("cv_path") or "").strip()
+        cl_rel = str(job.get("cover_letter_path") or "").strip()
+        has_local_docs = (
+            bool(cv_rel and cl_rel)
+            and resolve_path(cv_rel).exists()
+            and resolve_path(cl_rel).exists()
+        )
+        if not has_local_docs:
+            candidates.append(job)
+
+    if not candidates:
+        return 0
+
+    candidates.sort(
+        key=lambda j: (
+            1 if str(j.get("status") or "") != "applied" else 0,
+            str(j.get("discovery_date") or "") or (_extract_date_iso(str(j.get("posted_date") or "")) or ""),
+            int(j.get("id") or 0),
+        ),
+        reverse=True,
+    )
+
+    date_index, root_folders = drive.index_staged_folders()
+    if not date_index and not root_folders:
+        return 0
+
+    synced_jobs = 0
+    remote_downloads = 0
+    for job in candidates:
+        if remote_downloads >= max_remote_downloads:
+            break
+        jd_blob = str(job.get("jd_text") or "")
+        hint = re.search(r"job_applications/(\d{4}-\d{2}-\d{2})/", jd_blob)
+        target_date = (
+            (hint.group(1) if hint else "")
+            or str(job.get("discovery_date") or "").strip()
+            or _extract_date_iso(str(job.get("posted_date") or ""))
+            or today_date_str(cfg.app.timezone)
+        )
+        matched = GoogleDriveClient.match_staged_folder(
+            company=str(job.get("company") or ""),
+            target_date=target_date,
+            date_index=date_index,
+            root_folders=root_folders,
+        )
+        if matched is None:
+            continue
+        matched_date, comp_folder = matched
+        folder_slug = (
+            re.sub(r"[^A-Za-z0-9]+", "_", re.sub(r"\(.*?\)", "", str(job.get("company") or "")).strip()).strip("_")
+            or "Company"
+        )
+        try:
+            fetched = drive._download_company_folder_artifacts(
+                company_folder=comp_folder,
+                target_date=matched_date,
+                folder_slug=folder_slug,
+                staging_root=staging_root,
+                skip_if_local_exists=True,
+            )
+        except (RuntimeError, OSError):
+            continue
+        if not fetched or (not fetched.get("cv_path") and not fetched.get("cover_letter_path")):
+            continue
+        updates: dict[str, Any] = {
+            "drive_folder_url": str(fetched.get("drive_folder_url", "")),
+        }
+        if fetched.get("cv_path"):
+            updates["cv_path"] = to_repo_relative(Path(str(fetched["cv_path"])))
+        if fetched.get("cover_letter_path"):
+            updates["cover_letter_path"] = to_repo_relative(Path(str(fetched["cover_letter_path"])))
+        if fetched.get("audit_notes_path"):
+            updates["audit_notes_path"] = to_repo_relative(Path(str(fetched["audit_notes_path"])))
+        db.update_job_fields(int(job["id"]), **updates)
+        downloaded_files = fetched.get("downloaded_files") or []
+        if downloaded_files:
+            remote_downloads += 1
+        if downloaded_files or (not job.get("cv_path") and updates.get("cv_path")):
+            synced_jobs += 1
+    return synced_jobs
+
+
 def run_pull(
     cfg: AppConfig,
     db: StateDB,
     drive: GoogleDriveClient,
 ) -> dict[str, Any]:
-    """Pull historical jobs from Google Drive Tracker + QA Leadership Reports into local SQLite."""
+    """Pull historical jobs from Google Drive Tracker + QA Leadership Reports and sync missing staging docs."""
     assert_permitted("job-discovery-triage", "gsheets_read")
+    merged_duplicates = db.deduplicate_existing_jobs()
     master_cv_path = None
     master_prompt_ok = False
     if cfg.google_drive.drive_native and not drive.dry_run:
@@ -1451,7 +1548,8 @@ def run_pull(
         actions = sanitize_untrusted_text(row.get("Action Items", ""))
         notes = f"{summary}\n{actions}".strip()
         raw_tracker_date = row.get("Date Logged / Applied", "")
-        applied_date = (_extract_date_iso(raw_tracker_date) or "") if status == "applied" else ""
+        tracker_iso_date = _extract_date_iso(raw_tracker_date) or ""
+        applied_date = tracker_iso_date if status == "applied" else ""
 
         existing = db.find_duplicate(company=company, title=title, url=url)
         jid, is_new = db.upsert_job(
@@ -1464,11 +1562,12 @@ def run_pull(
                 "location": location,
                 "work_mode": infer_work_mode(location, notes),
                 "posted_date": raw_tracker_date or today_date_str(),
+                "discovery_date": (existing.get("discovery_date") if existing else "") or tracker_iso_date,
                 "applied_date": applied_date,
                 "jd_text": notes,
                 "verification_status": "Imported from Tracker",
                 "fit_score": existing["fit_score"] if existing else 7.5,
-                "verdict": "Apply (High Priority)" if status in ("applied", "ready_to_sync") else "Hold",
+                "verdict": "Apply (High Priority)" if status in ("applied", "ready_to_sync") else ("Discard" if status == "discarded" else "Hold"),
                 "status": status,
                 "archetype": choose_archetype({"title": title, "jd_text": notes}, cfg.candidate.archetypes),
             }
@@ -1493,15 +1592,27 @@ def run_pull(
         raw_status = row.get("Application Status (Live Tracker Sync)", "")
         status = _map_sheet_status(raw_status)
         flags = sanitize_untrusted_text(row.get("Key Qualifications & Verification Flags", ""))
-
-        # Skip if already imported from Tracker with matching company+title
-        existing = db.find_duplicate(company=company, title=title, url=url) or db.find_duplicate(
-            company=company, title=title
-        )
-        if existing is not None:
-            continue
+        rep_salary = sanitize_untrusted_text(row.get("Salary Range", ""))
         rep_posted = row.get("Posting Date", "") or today_date_str()
         rep_disc = _extract_date_iso(row.get("_tab", "")) or _extract_date_iso(rep_posted) or today_date_str()
+
+        existing = db.find_duplicate(company=company, title=title, url=url)
+        if existing is not None:
+            enrich: dict[str, Any] = {}
+            if rep_disc and not str(existing.get("discovery_date") or "").strip():
+                enrich["discovery_date"] = rep_disc
+            if rep_salary and str(existing.get("salary") or "").strip() in ("", "Undisclosed"):
+                enrich["salary"] = rep_salary
+            if location and not str(existing.get("location") or "").strip():
+                enrich["location"] = location
+            if url and not str(existing.get("url") or "").strip():
+                enrich["url"] = url
+                if portal:
+                    enrich["portal"] = portal
+            if enrich:
+                db.update_job_fields(int(existing["id"]), **enrich)
+            continue
+
         rep_applied = (_extract_date_iso(rep_posted) or rep_disc) if status == "applied" else ""
         jid, is_new = db.upsert_job(
             {
@@ -1512,7 +1623,7 @@ def run_pull(
                 "company": company,
                 "location": location,
                 "work_mode": infer_work_mode(location, flags),
-                "salary": sanitize_untrusted_text(row.get("Salary Range", "Undisclosed")),
+                "salary": rep_salary or "Undisclosed",
                 "posted_date": rep_posted,
                 "discovery_date": rep_disc,
                 "applied_date": rep_applied,
@@ -1527,14 +1638,18 @@ def run_pull(
         if is_new:
             imported += 1
 
+    artifacts_synced = _sync_missing_drive_artifacts(cfg=cfg, db=db, drive=drive)
+
     db.log_step_run(
         "pull",
         "ok",
-        f"Pulled {imported} new / {updated} updated jobs from Drive Sheets",
+        f"Pulled {imported} new / {updated} updated jobs from Drive Sheets ({artifacts_synced} Drive doc folders synced)",
     )
     return {
         "imported": imported,
         "updated": updated,
+        "merged_duplicates": merged_duplicates,
+        "artifacts_synced": artifacts_synced,
         "tracker_rows_read": len(tracker_rows),
         "report_rows_read": len(report_rows),
         "master_prompt_cached": master_prompt_ok,

@@ -35,6 +35,55 @@ def make_dedup_key(company: str, title: str, external_id: str = "", url: str = "
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
+def _extract_url_job_id(url: str) -> str:
+    """Extract an explicit job/requisition ID from a direct posting URL, or '' for generic search URLs."""
+    raw = (url or "").strip().lower()
+    if not raw:
+        return ""
+    patterns = (
+        r"[?&](?:vjk|jk|jobid|gh_jid)=([a-z0-9]{4,})",
+        r"/job-(\d{4,})\b",
+        r"/jobs?/(\d{4,})\b",
+        r"/j/[^?#]*?-(\d{4,})\b",
+        r"-(\d{6,})(?:[/?#]|$)",
+        r"/vacancy/[^?#]*?-([a-z0-9_]{8,})",
+        r"/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)",
+    )
+    for pat in patterns:
+        m = re.search(pat, raw)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _urls_compatible_for_dedup(url_a: str, url_b: str) -> bool:
+    """Return True when two URLs for the same (company, title) represent the same posting."""
+    a = (url_a or "").strip().lower().rstrip("/")
+    b = (url_b or "").strip().lower().rstrip("/")
+    if not a or not b or a == b:
+        return True
+    id_a = _extract_url_job_id(a)
+    id_b = _extract_url_job_id(b)
+    return not (id_a and id_b and id_a != id_b)
+
+
+def _pick_better_url(existing_url: str, incoming_url: str) -> str:
+    """Prefer explicit direct job URLs over generic search URLs over empty strings."""
+    cur = (existing_url or "").strip()
+    inc = (incoming_url or "").strip()
+    if not inc:
+        return cur
+    if not cur:
+        return inc
+    cur_id = _extract_url_job_id(cur)
+    inc_id = _extract_url_job_id(inc)
+    if inc_id and not cur_id:
+        return inc
+    if cur_id and not inc_id:
+        return cur
+    return inc if len(inc) >= len(cur) else cur
+
+
 def _extract_date_iso(raw_date: str) -> str | None:
     """Normalize sheet date strings like 'Dec 14, 2026' or '2026-12-04 (...)' to YYYY-MM-DD."""
     s = (raw_date or "").strip()
@@ -346,20 +395,36 @@ class StateDB:
             row = conn.execute("SELECT * FROM jobs WHERE dedup_key = ?", (key,)).fetchone()
             if row:
                 return dict(row)
+            if not external_id.strip():
+                norm_c = " ".join((company or "").lower().strip().split())
+                norm_t = " ".join((title or "").lower().strip().split())
+                candidates = conn.execute(
+                    """
+                    SELECT * FROM jobs
+                    WHERE LOWER(TRIM(company)) = ? AND LOWER(TRIM(title)) = ?
+                    ORDER BY CASE WHEN COALESCE(cv_path, '') != '' THEN 0 ELSE 1 END, id DESC
+                    """,
+                    (norm_c, norm_t),
+                ).fetchall()
+                for cand in candidates:
+                    if _urls_compatible_for_dedup(str(cand["url"] or ""), url):
+                        return dict(cand)
         return None
 
     def upsert_job(self, payload: dict[str, Any]) -> tuple[int, bool]:
-        """Insert or update a job by dedup_key. Returns (job_id, is_new)."""
+        """Insert or update a job by dedup_key or compatible (company, title). Returns (job_id, is_new)."""
         company = str(payload.get("company", "Unknown"))
         title = str(payload.get("title", "Unknown Role"))
         external_id = str(payload.get("external_id", ""))
         url = str(payload.get("url", ""))
-        dedup_key = payload.get("dedup_key") or make_dedup_key(company, title, external_id, url)
+        explicit_key = payload.get("dedup_key")
+        dedup_key = explicit_key or make_dedup_key(company, title, external_id, url)
         jd_text = str(payload.get("jd_text", ""))
         posted_date = str(payload.get("posted_date", today_date_str()))
         discovery_date = str(payload.get("discovery_date") or "").strip()
         expiry_date = str(payload.get("expiry_date") or _extract_expiry_date(posted_date, jd_text))
-        status_val = str(payload.get("status", "discovered"))
+        has_status = "status" in payload and bool(str(payload.get("status") or "").strip())
+        status_val = str(payload.get("status", "discovered")) if has_status else "discovered"
         applied_date = str(payload.get("applied_date") or "").strip()
         if not applied_date and status_val == "applied":
             applied_date = _extract_date_iso(posted_date) or today_date_str()
@@ -367,11 +432,66 @@ class StateDB:
         now = utc_now_iso()
 
         with self._connect() as conn:
-            existing = conn.execute("SELECT id FROM jobs WHERE dedup_key = ?", (dedup_key,)).fetchone()
-            if existing:
+            existing = conn.execute("SELECT * FROM jobs WHERE dedup_key = ?", (dedup_key,)).fetchone()
+            if existing is None and not explicit_key and not external_id.strip():
+                norm_c = " ".join(company.lower().strip().split())
+                norm_t = " ".join(title.lower().strip().split())
+                candidates = conn.execute(
+                    """
+                    SELECT * FROM jobs
+                    WHERE LOWER(TRIM(company)) = ? AND LOWER(TRIM(title)) = ?
+                    ORDER BY CASE WHEN COALESCE(cv_path, '') != '' THEN 0 ELSE 1 END, id DESC
+                    """,
+                    (norm_c, norm_t),
+                ).fetchall()
+                for cand in candidates:
+                    if _urls_compatible_for_dedup(str(cand["url"] or ""), url):
+                        existing = cand
+                        break
+
+            if existing is not None:
+                ex = dict(existing)
+                best_url = _pick_better_url(str(ex.get("url") or ""), url)
+                incoming_portal = str(payload.get("portal") or "").strip()
+                best_portal = incoming_portal if (best_url != ex.get("url") and incoming_portal) else (str(ex.get("portal") or "") or incoming_portal)
+                best_location = str(payload.get("location") or "").strip() or str(ex.get("location") or "")
+                inc_wm = str(payload.get("work_mode") or "").strip()
+                best_wm = inc_wm if (inc_wm and inc_wm != "Unknown") else str(ex.get("work_mode") or "Unknown")
+                inc_sal = str(payload.get("salary") or "").strip()
+                best_sal = inc_sal if (inc_sal and inc_sal != "Undisclosed") else str(ex.get("salary") or "Undisclosed")
+                best_posted = posted_date.strip() or str(ex.get("posted_date") or "")
+                existing_jd = str(ex.get("jd_text") or "")
+                if jd_text and (not existing_jd or len(jd_text) >= len(existing_jd)):
+                    best_jd = jd_text
+                    best_jd_hash = jd_hash
+                else:
+                    best_jd = existing_jd
+                    best_jd_hash = str(ex.get("jd_hash") or "")
+                best_status = status_val if has_status else str(ex.get("status") or "discovered")
+                best_arch = str(payload.get("archetype") or "").strip() or str(ex.get("archetype") or "")
+
+                new_key = str(ex["dedup_key"])
+                if not explicit_key and best_url != ex.get("url"):
+                    candidate_key = make_dedup_key(company, title, str(ex.get("external_id") or external_id), best_url)
+                    conflict = conn.execute(
+                        "SELECT id FROM jobs WHERE dedup_key = ? AND id != ?",
+                        (candidate_key, ex["id"]),
+                    ).fetchone()
+                    if conflict is None:
+                        new_key = candidate_key
+
                 conn.execute(
                     """
                     UPDATE jobs SET
+                        dedup_key = ?,
+                        portal = ?,
+                        url = ?,
+                        location = ?,
+                        work_mode = ?,
+                        salary = ?,
+                        posted_date = ?,
+                        jd_text = ?,
+                        jd_hash = ?,
                         verification_status = ?,
                         fit_score = ?,
                         fit_breakdown_json = ?,
@@ -379,20 +499,33 @@ class StateDB:
                         ats_collision_flag = ?,
                         ats_notes = ?,
                         verdict = ?,
-                        discovery_date = CASE WHEN ? != '' THEN ? ELSE discovery_date END,
+                        status = ?,
+                        archetype = ?,
+                        discovery_date = CASE WHEN COALESCE(discovery_date, '') = '' AND ? != '' THEN ? ELSE discovery_date END,
                         expiry_date = CASE WHEN ? != '' THEN ? ELSE expiry_date END,
                         applied_date = CASE WHEN COALESCE(applied_date, '') = '' AND ? != '' THEN ? ELSE applied_date END,
                         updated_at = ?
                     WHERE id = ?
                     """,
                     (
-                        payload.get("verification_status", "Active"),
-                        float(payload.get("fit_score", 0.0)),
-                        json.dumps(payload.get("fit_breakdown", {})),
-                        json.dumps(payload.get("watchouts", [])),
-                        int(bool(payload.get("ats_collision_flag", False))),
-                        str(payload.get("ats_notes", "")),
-                        payload.get("verdict", "Hold"),
+                        new_key,
+                        best_portal,
+                        best_url,
+                        best_location,
+                        best_wm,
+                        best_sal,
+                        best_posted,
+                        best_jd,
+                        best_jd_hash,
+                        payload.get("verification_status", ex.get("verification_status", "Active")),
+                        float(payload.get("fit_score", ex.get("fit_score", 0.0))),
+                        json.dumps(payload.get("fit_breakdown", json.loads(ex.get("fit_breakdown_json") or "{}"))),
+                        json.dumps(payload.get("watchouts", json.loads(ex.get("watchouts_json") or "[]"))),
+                        int(bool(payload.get("ats_collision_flag", ex.get("ats_collision_flag", False)))),
+                        str(payload.get("ats_notes", ex.get("ats_notes", ""))),
+                        payload.get("verdict", ex.get("verdict", "Hold")),
+                        best_status,
+                        best_arch,
                         discovery_date,
                         discovery_date,
                         expiry_date,
@@ -400,10 +533,10 @@ class StateDB:
                         applied_date,
                         applied_date,
                         now,
-                        existing["id"],
+                        ex["id"],
                     ),
                 )
-                return int(existing["id"]), False
+                return int(ex["id"]), False
 
             cur = conn.execute(
                 """
@@ -445,6 +578,156 @@ class StateDB:
                 ),
             )
             return int(cur.lastrowid), True
+
+    def deduplicate_existing_jobs(self) -> int:
+        """Merge compatible duplicate (company, title) rows while preserving staged artifacts and FKs."""
+        merged_count = 0
+        with self._connect() as conn:
+            dup_groups = conn.execute(
+                """
+                SELECT LOWER(TRIM(company)) AS nc, LOWER(TRIM(title)) AS nt
+                FROM jobs
+                GROUP BY nc, nt
+                HAVING COUNT(*) > 1
+                """
+            ).fetchall()
+
+            for grp in dup_groups:
+                rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM jobs WHERE LOWER(TRIM(company)) = ? AND LOWER(TRIM(title)) = ? ORDER BY id ASC",
+                        (grp["nc"], grp["nt"]),
+                    ).fetchall()
+                ]
+                clusters: list[list[dict[str, Any]]] = []
+                for row in rows:
+                    placed = False
+                    for cluster in clusters:
+                        if all(_urls_compatible_for_dedup(str(row.get("url") or ""), str(m.get("url") or "")) for m in cluster):
+                            cluster.append(row)
+                            placed = True
+                            break
+                    if not placed:
+                        clusters.append([row])
+
+                for cluster in clusters:
+                    if len(cluster) < 2:
+                        continue
+                    survivor = max(
+                        cluster,
+                        key=lambda r: (
+                            1 if str(r.get("cv_path") or "").strip() else 0,
+                            1 if str(r.get("cover_letter_path") or "").strip() else 0,
+                            1 if str(r.get("status") or "") == "applied" else 0,
+                            1 if str(r.get("verification_status") or "") == "Imported from Tracker" else 0,
+                            int(r["id"]),
+                        ),
+                    )
+                    losers = [r for r in cluster if r["id"] != survivor["id"]]
+                    latest_tracker = max(
+                        (r for r in cluster if str(r.get("verification_status") or "") == "Imported from Tracker"),
+                        key=lambda r: int(r["id"]),
+                        default=None,
+                    )
+                    newest = max(cluster, key=lambda r: int(r["id"]))
+
+                    merged_cv = next((str(r["cv_path"]) for r in sorted(cluster, key=lambda x: int(x["id"])) if str(r.get("cv_path") or "").strip()), "")
+                    merged_cl = next((str(r["cover_letter_path"]) for r in sorted(cluster, key=lambda x: int(x["id"])) if str(r.get("cover_letter_path") or "").strip()), "")
+                    merged_audit = next((str(r["audit_notes_path"]) for r in sorted(cluster, key=lambda x: int(x["id"])) if str(r.get("audit_notes_path") or "").strip()), "")
+                    merged_df = next((str(r["drive_folder_url"]) for r in cluster if str(r.get("drive_folder_url") or "").strip()), "")
+                    merged_dcv = next((str(r["drive_cv_url"]) for r in cluster if str(r.get("drive_cv_url") or "").strip()), "")
+                    merged_dcl = next((str(r["drive_cl_url"]) for r in cluster if str(r.get("drive_cl_url") or "").strip()), "")
+
+                    best_url = ""
+                    best_portal = str(survivor.get("portal") or "")
+                    for r in cluster:
+                        cand_url = _pick_better_url(best_url, str(r.get("url") or ""))
+                        if cand_url != best_url:
+                            best_url = cand_url
+                            if str(r.get("portal") or "").strip():
+                                best_portal = str(r["portal"])
+
+                    disc_dates = sorted(
+                        {
+                            d
+                            for r in cluster
+                            for d in (
+                                str(r.get("discovery_date") or "").strip(),
+                                _extract_date_iso(str(r.get("posted_date") or "")) or "",
+                            )
+                            if d
+                        }
+                    )
+                    best_disc = next((str(r.get("discovery_date") or "").strip() for r in cluster if str(r.get("discovery_date") or "").strip()), "") or (disc_dates[0] if disc_dates else "")
+                    best_salary = next(
+                        (str(r["salary"]) for r in cluster if str(r.get("salary") or "").strip() not in ("", "Undisclosed")),
+                        str(survivor.get("salary") or "Undisclosed"),
+                    )
+                    best_loc = next((str(r["location"]) for r in reversed(cluster) if str(r.get("location") or "").strip()), "")
+                    best_wm = next((str(r["work_mode"]) for r in reversed(cluster) if str(r.get("work_mode") or "").strip() not in ("", "Unknown")), str(survivor.get("work_mode") or "Unknown"))
+                    best_jd = max((str(r.get("jd_text") or "") for r in cluster), key=len)
+                    best_jd_hash = hashlib.sha256(best_jd.encode("utf-8")).hexdigest()[:16] if best_jd else ""
+                    best_applied_date = next((str(r["applied_date"]) for r in cluster if str(r.get("applied_date") or "").strip()), "")
+
+                    if any(str(r.get("status") or "") == "applied" for r in cluster):
+                        best_status = "applied"
+                        best_verdict = next((str(r["verdict"]) for r in cluster if str(r.get("status") or "") == "applied"), str(survivor.get("verdict") or "Apply (High Priority)"))
+                    elif latest_tracker is not None:
+                        best_status = str(latest_tracker["status"])
+                        best_verdict = str(latest_tracker["verdict"])
+                    else:
+                        best_status = str(newest["status"])
+                        best_verdict = str(newest["verdict"])
+
+                    sid = int(survivor["id"])
+                    for loser in losers:
+                        lid = int(loser["id"])
+                        for tbl in ("review_loops", "token_telemetry", "batch_run_items", "step_runs"):
+                            conn.execute(f"UPDATE {tbl} SET job_id = ? WHERE job_id = ?", (sid, lid))
+                        conn.execute("DELETE FROM jobs WHERE id = ?", (lid,))
+                        merged_count += 1
+
+                    cand_key = make_dedup_key(str(survivor["company"]), str(survivor["title"]), str(survivor.get("external_id") or ""), best_url)
+                    conflict = conn.execute("SELECT id FROM jobs WHERE dedup_key = ? AND id != ?", (cand_key, sid)).fetchone()
+                    final_key = str(survivor["dedup_key"]) if conflict is not None else cand_key
+                    conn.execute(
+                        """
+                        UPDATE jobs SET
+                            dedup_key = ?, portal = ?, url = ?, location = ?, work_mode = ?, salary = ?,
+                            discovery_date = ?, applied_date = ?, jd_text = ?, jd_hash = ?,
+                            status = ?, verdict = ?,
+                            cv_path = ?, cover_letter_path = ?, audit_notes_path = ?,
+                            drive_folder_url = ?, drive_cv_url = ?, drive_cl_url = ?,
+                            tracker_synced = CASE WHEN ? != '' OR tracker_synced = 1 THEN 1 ELSE 0 END,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            final_key,
+                            best_portal,
+                            best_url,
+                            best_loc,
+                            best_wm,
+                            best_salary,
+                            best_disc,
+                            best_applied_date,
+                            best_jd,
+                            best_jd_hash,
+                            best_status,
+                            best_verdict,
+                            merged_cv,
+                            merged_cl,
+                            merged_audit,
+                            merged_df,
+                            merged_dcv,
+                            merged_dcl,
+                            best_status if latest_tracker is not None else "",
+                            utc_now_iso(),
+                            sid,
+                        ),
+                    )
+        return merged_count
 
     def count_company_active_reqs(self, company: str) -> int:
         with self._connect() as conn:

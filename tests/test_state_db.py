@@ -255,3 +255,139 @@ def test_applied_date_backfill_preservation_and_followup_snapshot(tmp_path: Path
     assert snap["follow_ups_due_count"] == 1
     assert snap["follow_up_queue"][0]["company"] == "FollowUpCorp"
     assert any(item["date"] == ten_days_ago and item["count"] == 1 for item in snap["applied_by_date"])
+
+
+def test_dedup_handles_url_upgrade_and_preserves_distinct_reqs_and_merges_existing(tmp_path: Path):
+    db = StateDB(tmp_path / "dedup_upgrade.db")
+
+    # 1. Generic search URL -> upgraded to direct job URL should NOT duplicate
+    j_search, is_new_1 = db.upsert_job(
+        {
+            "company": "Aigen Technologies",
+            "title": "QA Architect",
+            "portal": "instahyre",
+            "url": "https://www.instahyre.com/test-architect-quality-assurance-lead-jobs-in-delhi-ncr/",
+            "status": "hold",
+            "posted_date": "Dec 21, 2026",
+        }
+    )
+    assert is_new_1 is True
+    assert db.find_duplicate(
+        "Aigen Technologies",
+        "QA Architect",
+        url="https://www.instahyre.com/job-448140-qa-architect-at-aigen-technologies-noida/",
+    ) is not None
+
+    j_direct, is_new_2 = db.upsert_job(
+        {
+            "company": "Aigen Technologies",
+            "title": "QA Architect",
+            "portal": "instahyre",
+            "url": "https://www.instahyre.com/job-448140-qa-architect-at-aigen-technologies-noida/",
+            "status": "ready_to_sync",
+            "posted_date": "Dec 21, 2026",
+        }
+    )
+    assert is_new_2 is False
+    assert j_direct == j_search
+    updated = db.get_job(j_search)
+    assert updated is not None
+    assert updated["url"] == "https://www.instahyre.com/job-448140-qa-architect-at-aigen-technologies-noida/"
+    assert updated["status"] == "ready_to_sync"
+
+    # 2. Distinct explicit job IDs on same company+title remain separate records
+    a1, new_a1 = db.upsert_job(
+        {
+            "company": "Amazon",
+            "title": "Lead SDET",
+            "portal": "instahyre",
+            "url": "https://www.instahyre.com/job-424468-lead-sdet-at-amazon-noida/",
+            "status": "applied",
+        }
+    )
+    a2, new_a2 = db.upsert_job(
+        {
+            "company": "Amazon",
+            "title": "Lead SDET",
+            "portal": "instahyre",
+            "url": "https://www.instahyre.com/job-433895-qa-manager-at-amazon-work-from-home/",
+            "status": "applied",
+        }
+    )
+    assert new_a1 is True and new_a2 is True and a1 != a2
+
+    # 3. Legacy duplicate cleanup preserves populated cv_path/cover_letter_path and merges cleanly
+    n1, _ = db.upsert_job(
+        {
+            "dedup_key": "legacy-natwest-1",
+            "company": "NatWest Group (Req R-00287678)",
+            "title": "AVP Quality Automation",
+            "portal": "direct_ats",
+            "url": "https://jobs.natwestgroup.com/search/natwest-digital-x/jobs/in/gurugram",
+            "status": "applied",
+        }
+    )
+    db.update_job_fields(
+        n1,
+        cv_path="staging/2026-12-14/NatWest_Group/CV.docx",
+        cover_letter_path="staging/2026-12-14/NatWest_Group/CL.docx",
+    )
+    n2, _ = db.upsert_job(
+        {
+            "dedup_key": "legacy-natwest-2",
+            "company": "NatWest Group (Req R-00287678)",
+            "title": "AVP Quality Automation",
+            "portal": "direct_ats",
+            "url": "https://jobs.natwestgroup.com/se",
+            "status": "applied",
+            "discovery_date": "2026-12-14",
+        }
+    )
+    assert n1 != n2
+    merged = db.deduplicate_existing_jobs()
+    assert merged >= 1
+    assert db.get_job(n2) is None
+    survivor = db.get_job(n1)
+    assert survivor is not None
+    assert survivor["cv_path"] == "staging/2026-12-14/NatWest_Group/CV.docx"
+    assert survivor["discovery_date"] == "2026-12-14"
+
+
+def test_upsert_job_updates_fields_without_clobbering_richer_jd(tmp_path: Path):
+    db = StateDB(tmp_path / "upsert_refresh.db")
+    rich_jd = "Full live job description: " + ("Playwright TypeScript OpenTelemetry CI/CD " * 10)
+    jid, _ = db.upsert_job(
+        {
+            "company": "Delta6Labs",
+            "title": "Head QA",
+            "portal": "hirist",
+            "url": "",
+            "location": "Noida",
+            "work_mode": "Unknown",
+            "jd_text": rich_jd,
+            "status": "approved",
+        }
+    )
+    jid2, is_new = db.upsert_job(
+        {
+            "company": "Delta6Labs",
+            "title": "Head QA",
+            "portal": "hirist",
+            "url": "https://www.hirist.com/j/delta6labs-1679252",
+            "location": "Gurugram | Hybrid",
+            "work_mode": "Hybrid",
+            "salary": "50 LPA",
+            "jd_text": "Short summary from tracker.",
+            "status": "ready_to_sync",
+        }
+    )
+    assert is_new is False
+    assert jid2 == jid
+    job = db.get_job(jid)
+    assert job is not None
+    assert job["url"] == "https://www.hirist.com/j/delta6labs-1679252"
+    assert job["location"] == "Gurugram | Hybrid"
+    assert job["work_mode"] == "Hybrid"
+    assert job["salary"] == "50 LPA"
+    assert job["jd_text"] == rich_jd
+    assert job["status"] == "ready_to_sync"

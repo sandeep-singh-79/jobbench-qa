@@ -560,3 +560,157 @@ def test_upload_resolves_when_cli_returns_non_json(tmp_path: Path, monkeypatch) 
     assert res["cv_url"] == "https://drive.google.com/file/d/id-CV_DXC.docx/view"
     assert res["cover_letter_url"] == "https://drive.google.com/file/d/id-CL_DXC.docx/view"
     assert res["audit_notes_url"] == "https://drive.google.com/file/d/id-Recruiter_Audit_Notes.md/view"
+
+
+def test_run_pull_syncs_staged_drive_artifacts_into_staging_and_db(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.app.dry_run = False
+    cfg.storage.staging_dir = str(tmp_path / "staging")
+    cfg.google_drive.drive_cache_dir = str(tmp_path / ".drive_cache")
+    cfg.google_drive.drive_native = True
+    monkeypatch.setenv("GSHEET_TRACKER_ID", "tracker-pull-docs")
+    monkeypatch.setenv("GSHEET_REPORTS_ID", "reports-pull-docs")
+    monkeypatch.setenv("GDRIVE_APPLICATIONS_FOLDER_ID", "apps-root-id")
+    monkeypatch.setenv("GDRIVE_MASTER_PROMPT_ID", "")
+    monkeypatch.setenv("GDRIVE_MASTER_CV_ID", "")
+
+    sample_docx = REPO_ROOT / "examples" / "sample_master_cv.docx"
+    download_calls: list[str] = []
+
+    def fake_run_cli(self, cmd: list[str]) -> str:
+        if cmd[:3] == ["gsheets", "readonly", "list-sheets"]:
+            return json.dumps([{"id": 0, "title": "Dashboard"}])
+        if cmd[:3] == ["gsheets", "readonly", "read"] and cmd[3] == "tracker-pull-docs":
+            return json.dumps(
+                [
+                    ["Job Title", "Company", "Location / Details", "Portal", "Application Status", "Date Logged / Applied", "Review Summary & Fit", "Action Items"],
+                    ["Quality Assurance Architect", "SBS (Sopra Banking Software)", "Noida", "Instahyre (https://www.instahyre.com/job-571094)", "Ready to Apply", "Dec 21, 2026", "Strong fit", "Apply"],
+                    ["Lead QA", "EXL Service", "Gurugram", "Naukri", "Applied", "Dec 18, 2026", "Applied cleanly", "Wait"],
+                    ["Staff QA (BLE)", "Unknown / Hirist", "Panchkula", "Hirist", "Discarded", "Dec 21, 2026", "Discard", "None"],
+                ]
+            )
+        if cmd[:3] == ["gdrive", "readonly", "ls"]:
+            parent = cmd[3]
+            if parent == "apps-root-id":
+                return json.dumps(
+                    [
+                        {"id": "d-21", "name": "2026-12-21", "mimeType": "application/vnd.google-apps.folder"},
+                        {"id": "d-18", "name": "2026-12-18", "mimeType": "application/vnd.google-apps.folder"},
+                    ]
+                )
+            if parent == "d-21":
+                return json.dumps([{"id": "f-sbs", "name": "SBS", "mimeType": "application/vnd.google-apps.folder"}])
+            if parent == "d-18":
+                return json.dumps([{"id": "f-exl", "name": "EXL_Service", "mimeType": "application/vnd.google-apps.folder"}])
+            if parent == "f-sbs":
+                return json.dumps(
+                    [
+                        {"id": "sbs-cv", "name": "Sandeep_Singh_QA_SBS.docx", "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+                        {"id": "sbs-cl", "name": "Sandeep_Singh_Cover_Letter_SBS.docx", "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+                        {"id": "sbs-notes", "name": "Recruiter_Audit_Notes.md", "mimeType": "text/markdown"},
+                    ]
+                )
+            if parent == "f-exl":
+                return json.dumps(
+                    [
+                        {"id": "exl-cv", "name": "Sandeep_Singh_Lead_QA_EXL.docx", "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+                        {"id": "exl-cl", "name": "Sandeep_Singh_Cover_Letter_EXL.docx", "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+                    ]
+                )
+        if cmd[:3] == ["gdrive", "readonly", "download"]:
+            fid = cmd[3]
+            out_path = Path(cmd[5])
+            download_calls.append(fid)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            if out_path.suffix == ".docx":
+                shutil.copy(sample_docx, out_path)
+            else:
+                out_path.write_text("# Audit passed\n", encoding="utf-8")
+            return f"Downloaded {out_path.name}"
+        return "{}"
+
+    monkeypatch.setattr(GoogleDriveClient, "_run_cli", fake_run_cli)
+    db = StateDB(tmp_path / "pull_docs.db")
+    drive = GoogleDriveClient(cfg, dry_run=False)
+
+    res = run_pull(cfg=cfg, db=db, drive=drive)
+    assert res["artifacts_synced"] == 2
+    assert len(download_calls) == 5
+
+    by_company = {j["company"]: j for j in db.list_jobs(limit=10)}
+    assert by_company["SBS (Sopra Banking Software)"]["cv_path"].endswith("Sandeep_Singh_QA_SBS.docx")
+    assert by_company["SBS (Sopra Banking Software)"]["cover_letter_path"].endswith("Sandeep_Singh_Cover_Letter_SBS.docx")
+    assert by_company["SBS (Sopra Banking Software)"]["audit_notes_path"].endswith("Recruiter_Audit_Notes.md")
+    assert by_company["SBS (Sopra Banking Software)"]["drive_folder_url"].endswith("/f-sbs")
+    assert (tmp_path / "staging" / "2026-12-21" / "SBS" / "Sandeep_Singh_QA_SBS.docx").exists()
+    assert by_company["EXL Service"]["cv_path"].endswith("Sandeep_Singh_Lead_QA_EXL.docx")
+    assert (tmp_path / "staging" / "2026-12-18" / "EXL_Service" / "Sandeep_Singh_Lead_QA_EXL.docx").exists()
+
+    # Subsequent pull must not re-download already-staged artifacts
+    download_calls.clear()
+    res2 = run_pull(cfg=cfg, db=db, drive=drive)
+    assert res2["artifacts_synced"] == 0
+    assert download_calls == []
+
+
+def test_run_pull_enriches_tracker_jobs_with_report_date_and_salary(tmp_path: Path, monkeypatch) -> None:
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.app.dry_run = False
+    cfg.google_drive.drive_native = False
+    monkeypatch.setenv("GSHEET_TRACKER_ID", "tracker-enrich")
+    monkeypatch.setenv("GSHEET_REPORTS_ID", "reports-enrich")
+
+    def fake_run_cli(self, cmd: list[str]) -> str:
+        if cmd[:3] == ["gsheets", "readonly", "list-sheets"]:
+            return json.dumps([{"id": 0, "title": "Dashboard"}, {"id": 1, "title": "Dec 17, 2026"}])
+        if cmd[:3] == ["gsheets", "readonly", "read"] and cmd[3] == "tracker-enrich":
+            return json.dumps(
+                [
+                    ["Job Title", "Company", "Location / Details", "Portal", "Application Status", "Date Logged / Applied", "Review Summary & Fit", "Action Items"],
+                    ["QA Architect / QA Engineering Manager", "Remotestate", "Noida", "Foundit", "Ready to Apply", "Dec 17, 2026", "Good fit", "Apply"],
+                ]
+            )
+        if cmd[:3] == ["gsheets", "readonly", "read"] and cmd[3] == "reports-enrich":
+            return json.dumps(
+                [
+                    ["Company Name", "Job Title", "Location / Work Mode", "Source", "Salary Range", "Posting Date", "Direct Application Link", "Key Qualifications & Verification Flags", "Application Status (Live Tracker Sync)"],
+                    ["Remotestate", "QA Architect / QA Engineering Manager", "Noida | Hybrid", "Foundit", "45-55 LPA", "Dec 16, 2026", "https://www.foundit.in/job/70317233", "Playwright, Python", "Not Applied"],
+                ]
+            )
+        return "{}"
+
+    monkeypatch.setattr(GoogleDriveClient, "_run_cli", fake_run_cli)
+    db = StateDB(tmp_path / "enrich.db")
+    drive = GoogleDriveClient(cfg, dry_run=False)
+
+    res = run_pull(cfg=cfg, db=db, drive=drive)
+    assert res["imported"] == 1
+    jobs = db.list_jobs(limit=10)
+    assert len(jobs) == 1
+    job = jobs[0]
+    assert job["status"] == "ready_to_sync"
+    assert job["discovery_date"] == "2026-12-17"
+    assert job["salary"] == "45-55 LPA"
+    assert job["url"] == "https://www.foundit.in/job/70317233"
+
+
+def test_download_file_cli_exports_google_doc_instead_of_binary_download(tmp_path: Path, monkeypatch) -> None:
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.app.dry_run = False
+    recorded: list[list[str]] = []
+
+    def fake_run_cli(self, cmd: list[str]) -> str:
+        recorded.append(cmd)
+        return "ok"
+
+    monkeypatch.setattr(GoogleDriveClient, "_run_cli", fake_run_cli)
+    drive = GoogleDriveClient(cfg, dry_run=False)
+    drive._download_file("doc-123", tmp_path / "Recruiter_Audit_Notes.md", mime_type="application/vnd.google-apps.document")
+    drive._download_file("doc-456", tmp_path / "Tailored_CV.docx", mime_type="application/vnd.google-apps.document")
+    drive._download_file("bin-789", tmp_path / "Binary_CV.docx", mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+
+    assert recorded[0] == ["gdrive", "readonly", "export", "doc-123", str(tmp_path / "Recruiter_Audit_Notes.md"), "--format", "md"]
+    assert recorded[1] == ["gdrive", "readonly", "export", "doc-456", str(tmp_path / "Tailored_CV.docx"), "--format", "docx"]
+    assert recorded[2] == ["gdrive", "readonly", "download", "bin-789", "--out", str(tmp_path / "Binary_CV.docx")]
