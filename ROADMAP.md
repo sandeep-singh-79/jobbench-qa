@@ -16,11 +16,16 @@
 - **Dual-Slot Encrypted Credential Vault (`src/vault.py`):** AES-256-GCM + `scrypt` (`N=16384`) passphrase vault + macOS Keychain slot (`config/credentials.local.enc`, `chmod 600`) for portal logins & OAuth tokens, with Tab 5 lock/unlock/rotation and CLI `vault` controls.
 - **Standalone Google OAuth Desktop & REST Backend (`src/google_oauth.py`, `src/gdrive_client.py`):** `google_drive.backend: auto | cli | api` with PKCE `S256` localhost loopback OAuth, encrypted refresh tokens in vault, and direct Drive v3 + Sheets v4 REST support outside the Antigravity sandbox.
 - **Applied Date Tracking, Backfill & Follow-Up Queue (`src/state_db.py`, `src/pipeline.py`, `DashboardTab.tsx`, `DiscoveryTab.tsx`):** Persists `applied_date` (`YYYY-MM-DD`) cleanly across submissions and Tracker/Reports pulls, displays `Applications Submitted by Date` and `Follow-Up Due (≥ 7d)` on **Tab 0**, and filters/sorts by `Applied Date` inside **Tab 1 → Applied**.
+- **Pluggable MCP Server Integration (MVP for Discovery):** Delivered Slice A/B/C + Sprint 4 hardening for stdio MCP discovery with server registry CRUD, env-key vault support, policy guardrails (role/phase/tool allowlists), tier gating, `best_effort`/`fail_closed` runtime modes, telemetry (`mcp_server_test`, `mcp_call`, `mcp_policy_block`), persisted discovery source metadata, and Config/UI operability.
 
 ---
 
 ## 2. Future Enhancements (Open)
 
+- **P0 — Incremental Drive/Sheets Pull by Date Range (New-Only Sync):** Add `pull` filters for `date_from`, `date_to`, and optional `only_new` so the harness can import only newly identified jobs for specific days/ranges, reduce sheet scan scope, and lower API/read overhead.
+- **P0 — Login-Gated JD Verification + Exact Posting URL Guarantee in Phase A:** Add a verification pass for `login-gated` / thin JDs using stored encrypted portal credentials, then persist/show the exact validated posting URL in **Phase A → Discovery** listings and related job detail payloads.
+- **P0 — MCP Integration Runtime Controls in Config UI:** Add frontend controls for `mcp_integration` (`enabled`, `mode`, `server_id`, `preferred_tool`, and tier toggles) so operators can activate/deactivate MCP discovery and change runtime behavior without editing YAML manually.
+- **P1 — MCP Integration Post-MVP (Pending):** Extend beyond current MVP with HTTP/SSE transports, broader cross-phase orchestration, advanced reliability controls (circuit-breakers/backpressure), and Tier 3 opt-in governance refinements.
 - **Web UI Per-Stage Model Dropdowns:** Allow changing `steps.<stage>.primary` directly in **Tab 5** without editing YAML.
 - **Live OpenRouter / Provider Balance Polling:** Fetch remaining credit balance from provider billing APIs where supported.
 - **Semantic Archive Search (`SQLite FTS5` / `sqlite-vec`):** Index 200+ past applications and interview prep notes inside `data/state.db` if the archive grows large.

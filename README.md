@@ -86,6 +86,20 @@ python -m src.cli ui --dry-run
 
 ---
 
+## MCP Discovery Pilot (Phase A)
+
+- Discovery can run via configured MCP server(s) using `mcp_integration` in [config/config.yaml](/Users/sandeep/Projects/hermes-job-ops/config/config.yaml).
+- Mode control:
+  - `best_effort`: fallback to native discovery on MCP failure
+  - `fail_closed`: return explicit error on MCP failure
+- Tier gates:
+  - Tier 1 enabled by default
+  - Tier 2 enabled for pilot
+  - Tier 3 remains opt-in (`tier3_enabled: false`)
+- Operational rollback and KPI signoff are documented in [MCP_DISCOVERY_RUNBOOK.md](/Users/sandeep/Projects/hermes-job-ops/docs/MCP_DISCOVERY_RUNBOOK.md).
+
+---
+
 ## `ego-lite` & Local-Only Portal Credentials (LinkedIn / Naukri)
 
 1. Install `citrolabs/ego-lite` on macOS and sign in once to isolated Spaces (`job-ops-linkedin`, `job-ops-naukri`) so your browser session persists without passwords.

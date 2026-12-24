@@ -300,7 +300,65 @@ portals:
     allow_submit: false
 
 # ---------------------------------------------------------------------------
-# 6. Google Drive & Sheets Integration (IDs via .env + Exact-Title Fallback)
+# 6A. Optional MCP Discovery Servers (stdio-only in current release)
+# ---------------------------------------------------------------------------
+mcp_servers:
+  briansjobsearch:
+    enabled: false
+    transport: "stdio"
+    command: "npx"
+    args:
+      - "-y"
+      - "briansjobsearch-mcp"
+    cwd: ""
+    env_refs:
+      - "TAVILY_API_KEY"
+      - "FIRECRAWL_API_KEY"
+      - "SERPAPI_API_KEY"
+      - "SEARXNG_URL"
+    allowed_roles:
+      - "job-discovery-triage"
+    allowed_phases:
+      - "discover"
+    allowed_tools:
+      - "plan_search"
+      - "find_jobs"
+      - "verify_jobs"
+    timeout_seconds: 10.0
+    max_output_bytes: 200000
+    search_provider_order:
+      - "tavily"
+      - "firecrawl"
+      - "serpapi"
+      - "searxng"
+    failover_status_codes:
+      tavily: [429, 432, 433, "5xx"]
+      firecrawl: [402, 429, "5xx"]
+      serpapi: [429, "5xx"]
+      searxng: []
+    failover_on_empty_results: false
+    firecrawl_max_limit: 10
+    provider_monthly_search_caps:
+      tavily: 1500
+      firecrawl: 500
+      serpapi: 50
+      searxng: 0 # 0 = unlimited / self-hosted
+    searxng_url_env: "SEARXNG_URL"
+    require_searxng_json: true
+
+mcp_integration:
+  enabled: false
+  mode: "best_effort"              # "best_effort" | "fail_closed"
+  server_id: "briansjobsearch"     # must exist in mcp_servers
+  preferred_tool: "find_jobs"      # Tier 1 default
+  allowed_portals:
+    - "direct_ats"
+  tier1_enabled: true
+  tier2_enabled: true
+  tier3_enabled: false
+
+# ---------------------------------------------------------------------------
+# 7. Google Drive & Sheets Integration (IDs via .env + Exact-Title Fallback)
 # ---------------------------------------------------------------------------
 google_drive:
   master_prompt_title: "Daily_Job_Application_Master_Prompt.md"

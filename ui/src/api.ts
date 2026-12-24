@@ -17,6 +17,14 @@ export interface JobRecord {
   channel_category?: string;
   jd_text: string;
   verification_status: string;
+  discovery_source?: string;
+  mcp_run?: {
+    tool?: string;
+    status?: string;
+    latency_ms?: number;
+    message?: string;
+    mode?: string;
+  };
   fit_score: number;
   fit_breakdown: Record<string, number>;
   watchouts: string[];
@@ -237,6 +245,21 @@ export const api = {
     req<any>("/api/portals", { method: "POST", body: JSON.stringify(payload) }),
   deletePortal: (portal: string) =>
     req<any>(`/api/portals/${encodeURIComponent(portal)}`, { method: "DELETE" }),
+  upsertMcpServer: (payload: Record<string, unknown>) =>
+    req<any>("/api/mcp-servers", { method: "POST", body: JSON.stringify(payload) }),
+  deleteMcpServer: (serverId: string) =>
+    req<any>(`/api/mcp-servers/${encodeURIComponent(serverId)}`, { method: "DELETE" }),
+  testMcpServer: (serverId: string) =>
+    req<any>(`/api/mcp-servers/${encodeURIComponent(serverId)}/test`, { method: "POST" }),
+  saveMcpEnvKey: (key: string, value: string, passphrase?: string, remember_in_keyring = true) =>
+    req<any>("/api/mcp-env-keys", {
+      method: "PUT",
+      body: JSON.stringify({ key, value, passphrase: passphrase || undefined, remember_in_keyring }),
+    }),
+  deleteMcpEnvKey: (key: string) =>
+    req<any>(`/api/mcp-env-keys/${encodeURIComponent(key)}`, { method: "DELETE" }),
+  testMcpEnvKey: (key: string) =>
+    req<any>(`/api/mcp-env-keys/${encodeURIComponent(key)}/test`, { method: "POST" }),
   getGoogleOAuthStatus: () => req<{ google_oauth_status: any }>("/api/google-oauth/status"),
   setGoogleBackend: (backend: "auto" | "cli" | "api") =>
     req<any>("/api/google-oauth/backend", { method: "PUT", body: JSON.stringify({ backend }) }),

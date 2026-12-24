@@ -11,23 +11,33 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
 
 from src.config import (
     DEFAULT_CONFIG_PATH,
     REPO_ROOT,
+    MCPServerConfig,
     PortalConfig,
+    check_mcp_env_key_health,
     check_portal_credentials_status,
     check_provider_health,
+    delete_mcp_env_key,
+    delete_mcp_server_config,
     delete_portal_config,
     delete_portal_credentials,
     delete_provider_api_key,
     ensure_within_dir,
+    normalize_slug,
     redact_config_for_ui,
     resolve_path,
     save_google_backend,
+    save_mcp_env_key,
     save_portal_credentials,
     save_provider_api_key,
+    test_mcp_env_key,
+    test_mcp_server,
     test_provider_key,
+    upsert_mcp_server_config,
     upsert_portal_config,
 )
 from src.docx_engine import (
@@ -82,6 +92,8 @@ from src.web.schemas import (
     GoogleBackendRequest,
     GoogleOAuthStartRequest,
     LogReportsRequest,
+    MCPEnvKeyRequest,
+    MCPServerUpsertRequest,
     PortalCredentialsRequest,
     PortalUpsertRequest,
     ProviderKeyRequest,
@@ -117,6 +129,13 @@ def create_app(
             db_path_override=db_path_override,
             env_path_override=env_path_override,
         )
+
+    mcp_test_cache: dict[str, dict[str, Any]] = {}
+
+    def _redacted_config(cfg: Any) -> dict[str, Any]:
+        data = redact_config_for_ui(cfg, env_path=env_path_override)
+        data["mcp_test_cache"] = mcp_test_cache
+        return data
 
     @app.get("/api/health")
     def api_health() -> dict[str, Any]:
@@ -563,7 +582,7 @@ def create_app(
     @app.get("/api/config")
     def api_get_config() -> dict[str, Any]:
         ctx = get_ctx()
-        return redact_config_for_ui(ctx.cfg, env_path=env_path_override)
+        return _redacted_config(ctx.cfg)
 
     @app.put("/api/config/thresholds")
     def api_update_thresholds(req: ConfigUpdateRequest) -> dict[str, Any]:
@@ -599,13 +618,15 @@ def create_app(
         target = config_path or DEFAULT_CONFIG_PATH
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
-        return redact_config_for_ui(cfg, env_path=env_path_override)
+        return _redacted_config(cfg)
 
     def _vault_payload(cfg: Any, vault_status: dict[str, Any] | None = None) -> dict[str, Any]:
         return {
             "vault_status": vault_status if vault_status is not None else get_vault_status(cfg, env_path=env_path_override),
             "portal_credentials": check_portal_credentials_status(cfg, env_path=env_path_override),
             "provider_health": check_provider_health(cfg, env_path=env_path_override),
+            "mcp_env_health": check_mcp_env_key_health(cfg, env_path=env_path_override),
+            "mcp_test_cache": mcp_test_cache,
         }
 
     @app.get("/api/vault/status")
@@ -738,7 +759,7 @@ def create_app(
         return {
             "status": "saved",
             "portal": slug,
-            "config": redact_config_for_ui(updated_cfg, env_path=env_path_override),
+            "config": _redacted_config(updated_cfg),
         }
 
     @app.delete("/api/portals/{portal_name}")
@@ -752,8 +773,141 @@ def create_app(
         return {
             "deleted": True,
             "portal": portal_name,
-            "config": redact_config_for_ui(ctx.cfg, env_path=env_path_override),
+            "config": _redacted_config(ctx.cfg),
         }
+
+    @app.post("/api/mcp-servers")
+    def api_upsert_mcp_server(req: MCPServerUpsertRequest) -> dict[str, Any]:
+        ctx = get_ctx()
+        slug = normalize_slug(req.id)
+        exists = slug in ctx.cfg.mcp_servers
+        if exists and not req.replace_existing:
+            raise HTTPException(
+                status_code=409,
+                detail=f"MCP server '{req.id}' already exists. Use edit flow to replace existing config.",
+            )
+        env_refs = [v.strip() for v in req.env_refs if v.strip()]
+        allowed_roles = [v.strip().lower() for v in req.allowed_roles if v.strip()]
+        allowed_phases = [v.strip().lower() for v in req.allowed_phases if v.strip()]
+        allowed_tools = [v.strip() for v in req.allowed_tools if v.strip()]
+        try:
+            mcp_cfg = MCPServerConfig(
+                enabled=req.enabled,
+                transport=req.transport,
+                command=req.command.strip(),
+                args=[v.strip() for v in req.args if v.strip()],
+                cwd=req.cwd.strip(),
+                env_refs=env_refs,
+                allowed_roles=allowed_roles,
+                allowed_phases=allowed_phases or ["discover"],
+                allowed_tools=allowed_tools,
+                timeout_seconds=req.timeout_seconds,
+                max_output_bytes=req.max_output_bytes,
+                search_provider_order=[v.strip().lower() for v in req.search_provider_order if v.strip()],
+                failover_on_empty_results=req.failover_on_empty_results,
+                firecrawl_max_limit=req.firecrawl_max_limit,
+                provider_monthly_search_caps=req.provider_monthly_search_caps,
+                require_searxng_json=req.require_searxng_json,
+            )
+            slug, updated_cfg = upsert_mcp_server_config(req.id, mcp_cfg, ctx.cfg, config_path=config_path)
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        mcp_test_cache.pop(slug, None)
+        return {
+            "status": "saved",
+            "mode": "updated" if exists else "created",
+            "mcp_server": slug,
+            "config": _redacted_config(updated_cfg),
+        }
+
+    @app.delete("/api/mcp-servers/{server_id}")
+    def api_delete_mcp_server(server_id: str) -> dict[str, Any]:
+        ctx = get_ctx()
+        deleted = delete_mcp_server_config(server_id, ctx.cfg, config_path=config_path)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"MCP server '{server_id}' not found.")
+        for key in list(mcp_test_cache.keys()):
+            if key not in ctx.cfg.mcp_servers:
+                mcp_test_cache.pop(key, None)
+        return {
+            "deleted": True,
+            "mcp_server": server_id,
+            "config": _redacted_config(ctx.cfg),
+        }
+
+    @app.post("/api/mcp-servers/{server_id}/test")
+    def api_test_mcp_server(server_id: str) -> dict[str, Any]:
+        ctx = get_ctx()
+        slug = normalize_slug(server_id)
+        if slug not in ctx.cfg.mcp_servers:
+            raise HTTPException(status_code=404, detail=f"MCP server '{server_id}' not found.")
+        try:
+            result = test_mcp_server(server_id, ctx.cfg, env_path=env_path_override)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        mcp_test_cache[result["server"]] = result
+        ctx.db.log_step_run(
+            "mcp_server_test",
+            "ok" if result.get("ok") else "error",
+            f"{result.get('server')} [{result.get('status')}] {result.get('message')}",
+        )
+        get_subtask_logger(ctx.cfg.storage.log_file).log(
+            "mcp_server_test",
+            step="config",
+            status="ok" if result.get("ok") else "error",
+            details={
+                "server": result.get("server"),
+                "status": result.get("status"),
+                "tool_count": result.get("tool_count", 0),
+            },
+        )
+        return result
+
+    @app.put("/api/mcp-env-keys")
+    def api_save_mcp_env_key(req: MCPEnvKeyRequest) -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            key, stored_in = save_mcp_env_key(
+                req.key,
+                req.value,
+                ctx.cfg,
+                passphrase=req.passphrase,
+                remember_in_keyring=req.remember_in_keyring,
+                env_path=env_path_override,
+            )
+        except VaultLockedError as exc:
+            raise HTTPException(status_code=423, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "status": "saved",
+            "key": key,
+            "stored_in": stored_in.name,
+            **_vault_payload(ctx.cfg),
+        }
+
+    @app.delete("/api/mcp-env-keys/{env_key}")
+    def api_delete_mcp_env_key(env_key: str) -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            deleted = delete_mcp_env_key(env_key, ctx.cfg, env_path=env_path_override)
+        except VaultLockedError as exc:
+            raise HTTPException(status_code=423, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "deleted": deleted,
+            "key": env_key.strip().upper(),
+            **_vault_payload(ctx.cfg),
+        }
+
+    @app.post("/api/mcp-env-keys/{env_key}/test")
+    def api_test_mcp_env_key(env_key: str) -> dict[str, Any]:
+        ctx = get_ctx()
+        try:
+            return test_mcp_env_key(env_key, ctx.cfg, env_path=env_path_override)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.put("/api/providers/keys")
     def api_save_provider_key(req: ProviderKeyRequest) -> dict[str, Any]:
@@ -816,7 +970,7 @@ def create_app(
         return {
             "status": "saved",
             "google_oauth_status": get_google_oauth_status(updated),
-            "config": redact_config_for_ui(updated, env_path=env_path_override),
+            "config": _redacted_config(updated),
         }
 
     @app.post("/api/google-oauth/start")
@@ -847,7 +1001,7 @@ def create_app(
         return {
             "status": "disconnected",
             "google_oauth_status": st,
-            "config": redact_config_for_ui(ctx.cfg, env_path=env_path_override),
+            "config": _redacted_config(ctx.cfg),
         }
 
     @app.get("/api/permissions")

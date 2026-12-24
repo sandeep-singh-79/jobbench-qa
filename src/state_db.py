@@ -222,6 +222,8 @@ class StateDB:
                     jd_text TEXT DEFAULT '',
                     jd_hash TEXT DEFAULT '',
                     verification_status TEXT DEFAULT 'Active',
+                    discovery_source TEXT DEFAULT 'native',
+                    mcp_run_json TEXT DEFAULT '{}',
                     fit_score REAL DEFAULT 0.0,
                     fit_breakdown_json TEXT DEFAULT '{}',
                     watchouts_json TEXT DEFAULT '[]',
@@ -326,6 +328,10 @@ class StateDB:
                 conn.execute("ALTER TABLE jobs ADD COLUMN expiry_date TEXT DEFAULT '';")
             if "applied_date" not in job_cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN applied_date TEXT DEFAULT '';")
+            if "discovery_source" not in job_cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN discovery_source TEXT DEFAULT 'native';")
+            if "mcp_run_json" not in job_cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN mcp_run_json TEXT DEFAULT '{}';")
             self._backfill_applied_dates(conn)
             cols = {
                 row["name"]
@@ -493,6 +499,8 @@ class StateDB:
                         jd_text = ?,
                         jd_hash = ?,
                         verification_status = ?,
+                        discovery_source = ?,
+                        mcp_run_json = ?,
                         fit_score = ?,
                         fit_breakdown_json = ?,
                         watchouts_json = ?,
@@ -518,6 +526,8 @@ class StateDB:
                         best_jd,
                         best_jd_hash,
                         payload.get("verification_status", ex.get("verification_status", "Active")),
+                        str(payload.get("discovery_source", ex.get("discovery_source", "native"))),
+                        json.dumps(payload.get("mcp_run", json.loads(ex.get("mcp_run_json") or "{}"))),
                         float(payload.get("fit_score", ex.get("fit_score", 0.0))),
                         json.dumps(payload.get("fit_breakdown", json.loads(ex.get("fit_breakdown_json") or "{}"))),
                         json.dumps(payload.get("watchouts", json.loads(ex.get("watchouts_json") or "[]"))),
@@ -543,10 +553,10 @@ class StateDB:
                 INSERT INTO jobs (
                     dedup_key, external_id, portal, url, title, company, location,
                     work_mode, salary, posted_date, discovery_date, expiry_date, applied_date, jd_text, jd_hash,
-                    verification_status, fit_score, fit_breakdown_json, watchouts_json,
+                    verification_status, discovery_source, mcp_run_json, fit_score, fit_breakdown_json, watchouts_json,
                     ats_collision_flag, ats_notes, verdict, status, archetype,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     dedup_key,
@@ -565,6 +575,8 @@ class StateDB:
                     jd_text,
                     jd_hash,
                     str(payload.get("verification_status", "Active")),
+                    str(payload.get("discovery_source", "native")),
+                    json.dumps(payload.get("mcp_run", {})),
                     float(payload.get("fit_score", 0.0)),
                     json.dumps(payload.get("fit_breakdown", {})),
                     json.dumps(payload.get("watchouts", [])),
@@ -772,6 +784,8 @@ class StateDB:
         d = dict(row)
         d["fit_breakdown"] = json.loads(d.pop("fit_breakdown_json", "{}") or "{}")
         d["watchouts"] = json.loads(d.pop("watchouts_json", "[]") or "[]")
+        d["mcp_run"] = json.loads(d.pop("mcp_run_json", "{}") or "{}")
+        d["discovery_source"] = str(d.get("discovery_source") or "native")
         d["ats_collision_flag"] = bool(d.get("ats_collision_flag"))
         d["tracker_synced"] = bool(d.get("tracker_synced"))
 

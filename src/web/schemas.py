@@ -112,6 +112,44 @@ class PortalUpsertRequest(BaseModel):
     enabled: bool = True
 
 
+class MCPServerUpsertRequest(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+    transport: Literal["stdio"] = "stdio"
+    command: str = Field(min_length=1, max_length=512)
+    args: list[str] = Field(default_factory=list, max_length=32)
+    cwd: str = Field(default="", max_length=512)
+    env_refs: list[str] = Field(default_factory=list, max_length=32)
+    allowed_roles: list[str] = Field(default_factory=list, max_length=32)
+    allowed_phases: list[str] = Field(default_factory=lambda: ["discover"], max_length=16)
+    allowed_tools: list[str] = Field(default_factory=list, max_length=128)
+    timeout_seconds: float = Field(default=10.0, gt=0.1, le=120.0)
+    max_output_bytes: int = Field(default=200000, ge=4096, le=5000000)
+    search_provider_order: list[str] = Field(
+        default_factory=lambda: ["tavily", "firecrawl", "serpapi", "searxng"],
+        max_length=8,
+    )
+    failover_on_empty_results: bool = False
+    firecrawl_max_limit: int = Field(default=10, ge=1, le=10)
+    provider_monthly_search_caps: dict[str, int] = Field(
+        default_factory=lambda: {
+            "tavily": 1500,
+            "firecrawl": 500,
+            "serpapi": 50,
+            "searxng": 0,
+        }
+    )
+    require_searxng_json: bool = True
+    replace_existing: bool = False
+    enabled: bool = True
+
+
+class MCPEnvKeyRequest(BaseModel):
+    key: str = Field(min_length=1, max_length=128)
+    value: str = Field(min_length=1, max_length=4096)
+    passphrase: str | None = Field(default=None, max_length=256)
+    remember_in_keyring: bool = True
+
+
 class GoogleBackendRequest(BaseModel):
     backend: Literal["auto", "cli", "api"]
 

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import shutil
 import stat
+import sys
+import time
 from pathlib import Path
 
+import yaml
 from fastapi.testclient import TestClient
 
-from src.config import EXAMPLE_CONFIG_PATH
+from src.config import EXAMPLE_CONFIG_PATH, MCPServerConfig, load_config
 from src.web.app import create_app
 
 
@@ -300,6 +302,689 @@ def test_provider_api_keys_encrypted_vault_lifecycle_and_423_locked(tmp_path: Pa
     assert del_res.json()["deleted"] is True
     assert del_res.json()["provider_health"]["openai"]["key_status"] == "NOT SET"
     assert del_res.json()["vault_status"]["provider_key_count"] == 1
+
+
+def test_mcp_server_registry_and_test_endpoint(tmp_path: Path):
+    cfg_copy = tmp_path / "config.yaml"
+    cfg_copy.write_text(EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+    app = create_app(
+        config_path=cfg_copy,
+        dry_run=True,
+        db_path_override=tmp_path / "mcp_web_test.db",
+    )
+    client = TestClient(app)
+
+    mcp_stub = tmp_path / "mcp_stub.py"
+    mcp_stub.write_text(
+        (
+            "import json\n"
+            "import sys\n"
+            "\n"
+            "def read_msg():\n"
+            "    line = sys.stdin.readline()\n"
+            "    if not line:\n"
+            "        return None\n"
+            "    return json.loads(line)\n"
+            "\n"
+            "def send_msg(payload):\n"
+            "    sys.stdout.write(json.dumps(payload, separators=(',', ':'), ensure_ascii=True) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+            "\n"
+            "while True:\n"
+            "    msg = read_msg()\n"
+            "    if msg is None:\n"
+            "        break\n"
+            "    method = msg.get('method')\n"
+            "    req_id = msg.get('id')\n"
+            "    if method == 'initialize':\n"
+            "        send_msg({'jsonrpc':'2.0','id':req_id,'result':{'protocolVersion':'2025-12-11','capabilities':{'tools':{}},'serverInfo':{'name':'stub','version':'0.1.0'}}})\n"
+            "    elif method == 'notifications/initialized':\n"
+            "        continue\n"
+            "    elif method == 'tools/list':\n"
+            "        send_msg({'jsonrpc':'2.0','id':req_id,'result':{'tools':[{'name':'plan_search'},{'name':'find_jobs'}]}})\n"
+            "    else:\n"
+            "        send_msg({'jsonrpc':'2.0','id':req_id,'error':{'code':-32601,'message':'method not found'}})\n"
+        ),
+        encoding="utf-8",
+    )
+
+    add_res = client.post(
+        "/api/mcp-servers",
+        json={
+            "id": "briansjobsearch-test",
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [str(mcp_stub)],
+            "allowed_roles": ["job-discovery-triage"],
+            "allowed_phases": ["discover"],
+            "allowed_tools": ["plan_search", "find_jobs"],
+            "timeout_seconds": 5.0,
+            "enabled": True,
+        },
+    )
+    assert add_res.status_code == 200
+    assert add_res.json()["mode"] == "created"
+    assert "briansjobsearch_test" in add_res.json()["config"]["mcp_servers"]
+
+    dup_res = client.post(
+        "/api/mcp-servers",
+        json={
+            "id": "briansjobsearch-test",
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [str(mcp_stub)],
+            "allowed_roles": ["job-discovery-triage"],
+            "allowed_phases": ["discover"],
+            "allowed_tools": ["plan_search", "find_jobs"],
+            "timeout_seconds": 5.0,
+            "enabled": True,
+        },
+    )
+    assert dup_res.status_code == 409
+
+    bad_policy = client.post(
+        "/api/mcp-servers",
+        json={
+            "id": "policy-missing",
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [str(mcp_stub)],
+            "allowed_phases": ["discover"],
+            "allowed_tools": ["find_jobs"],
+            "enabled": True,
+        },
+    )
+    assert bad_policy.status_code == 400
+
+    test_res = client.post("/api/mcp-servers/briansjobsearch-test/test")
+    assert test_res.status_code == 200
+    assert test_res.json()["ok"] is True
+    assert test_res.json()["status"] == "ok"
+    assert test_res.json()["tools"] == ["find_jobs", "plan_search"]
+
+    missing_test = client.post("/api/mcp-servers/unknown-server/test")
+    assert missing_test.status_code == 404
+
+    config_res = client.get("/api/config")
+    assert config_res.status_code == 200
+    assert "briansjobsearch_test" in config_res.json().get("mcp_test_cache", {})
+
+    update_res = client.post(
+        "/api/mcp-servers",
+        json={
+            "id": "briansjobsearch-test",
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [str(mcp_stub)],
+            "allowed_roles": ["job-discovery-triage"],
+            "allowed_phases": ["discover"],
+            "allowed_tools": ["plan_search", "find_jobs"],
+            "timeout_seconds": 8.0,
+            "replace_existing": True,
+            "enabled": True,
+        },
+    )
+    assert update_res.status_code == 200
+    assert update_res.json()["mode"] == "updated"
+    config_after_update = client.get("/api/config")
+    assert "briansjobsearch_test" not in config_after_update.json().get("mcp_test_cache", {})
+
+    invalid_res = client.post(
+        "/api/mcp-servers",
+        json={
+            "id": "briansjobsearch-test",
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [str(mcp_stub)],
+            "allowed_roles": ["job-discovery-triage"],
+            "allowed_phases": ["discover"],
+            "allowed_tools": ["plan_search", "find_jobs"],
+            "search_provider_order": ["firecrawl", "tavily", "serpapi"],
+            "replace_existing": True,
+            "enabled": True,
+        },
+    )
+    assert invalid_res.status_code == 400
+    invalid_cap = client.post(
+        "/api/mcp-servers",
+        json={
+            "id": "briansjobsearch-test",
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [str(mcp_stub)],
+            "allowed_roles": ["job-discovery-triage"],
+            "allowed_phases": ["discover"],
+            "allowed_tools": ["plan_search", "find_jobs"],
+            "firecrawl_max_limit": 11,
+            "replace_existing": True,
+            "enabled": True,
+        },
+    )
+    assert invalid_cap.status_code == 422
+    bad_cmd = client.post(
+        "/api/mcp-servers",
+        json={
+            "id": "briansjobsearch-test",
+            "transport": "stdio",
+            "command": "bash",
+            "args": [str(mcp_stub)],
+            "allowed_roles": ["job-discovery-triage"],
+            "allowed_phases": ["discover"],
+            "allowed_tools": ["plan_search", "find_jobs"],
+            "replace_existing": True,
+            "enabled": True,
+        },
+    )
+    assert bad_cmd.status_code == 400
+
+    del_res = client.delete("/api/mcp-servers/briansjobsearch-test")
+    assert del_res.status_code == 200
+    assert "briansjobsearch_test" not in del_res.json()["config"]["mcp_servers"]
+
+
+def test_mcp_env_key_crud_and_probe(tmp_path: Path):
+    cfg_copy = tmp_path / "config.yaml"
+    vault_path = tmp_path / "credentials.local.enc"
+    cred_path = tmp_path / "credentials.local.yaml"
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+    raw = (
+        EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8")
+        .replace('credentials_file: "config/credentials.local.yaml"', f'credentials_file: "{cred_path}"')
+        .replace('vault_file: "config/credentials.local.enc"', f'vault_file: "{vault_path}"')
+    )
+    cfg_copy.write_text(raw, encoding="utf-8")
+    app = create_app(
+        config_path=cfg_copy,
+        dry_run=True,
+        db_path_override=tmp_path / "mcp_env_test.db",
+        env_path_override=env_file,
+    )
+    client = TestClient(app)
+
+    save_res = client.put(
+        "/api/mcp-env-keys",
+        json={"key": "BRAVE_API_KEY", "value": "brv-abc-123"},
+    )
+    assert save_res.status_code == 200
+    assert save_res.json()["stored_in"] in {".env", "credentials.local.enc"}
+    assert "brv-abc-123" not in save_res.text
+
+    test_res = client.post("/api/mcp-env-keys/BRAVE_API_KEY/test")
+    assert test_res.status_code == 200
+    assert test_res.json()["ok"] is True
+    assert test_res.json()["status"] == "set"
+
+    del_res = client.delete("/api/mcp-env-keys/BRAVE_API_KEY")
+    assert del_res.status_code == 200
+    assert del_res.json()["deleted"] is True
+
+    missing_res = client.post("/api/mcp-env-keys/BRAVE_API_KEY/test")
+    assert missing_res.status_code == 200
+    assert missing_res.json()["ok"] is False
+    assert missing_res.json()["status"] == "missing_key"
+
+
+def test_discover_uses_mcp_integration_and_respects_modes(tmp_path: Path):
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+
+    ok_stub = tmp_path / "mcp_discover_ok.py"
+    ok_stub.write_text(
+        (
+            "import json\n"
+            "import sys\n"
+            "while True:\n"
+            "    line = sys.stdin.readline()\n"
+            "    if not line:\n"
+            "        break\n"
+            "    msg = json.loads(line)\n"
+            "    method = msg.get('method')\n"
+            "    req_id = msg.get('id')\n"
+            "    if method == 'initialize':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'protocolVersion':'2025-12-11','capabilities':{'tools':{}},'serverInfo':{'name':'stub','version':'0.1.0'}}}\n"
+            "    elif method == 'tools/list':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'tools':[{'name':'find_jobs'}]}}\n"
+            "    elif method == 'tools/call':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'jobs':[{'title':'Principal SDET','company':'Acme','apply_url':'https://jobs.example/1','location':'Remote','snippet':'automation testing','source':'linkedin'}]}}\n"
+            "    else:\n"
+            "        continue\n"
+            "    sys.stdout.write(json.dumps(out)+'\\n')\n"
+            "    sys.stdout.flush()\n"
+        ),
+        encoding="utf-8",
+    )
+    cfg.mcp_servers["bjs"] = MCPServerConfig(
+        enabled=True,
+        command=sys.executable,
+        args=[str(ok_stub)],
+        allowed_roles=["job-discovery-triage"],
+        allowed_phases=["discover"],
+        allowed_tools=["find_jobs"],
+    )
+    cfg.mcp_integration.enabled = True
+    cfg.mcp_integration.mode = "best_effort"
+    cfg.mcp_integration.server_id = "bjs"
+    cfg.mcp_integration.preferred_tool = "find_jobs"
+    cfg_copy = tmp_path / "config_ok.yaml"
+    cfg_copy.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+
+    app_ok = create_app(
+        config_path=cfg_copy,
+        dry_run=True,
+        db_path_override=tmp_path / "mcp_discover_ok.db",
+    )
+    client_ok = TestClient(app_ok)
+    mcp_res = client_ok.post("/api/jobs/discover", json={"portal": "direct_ats"})
+    assert mcp_res.status_code == 200
+    body = mcp_res.json()
+    assert str(body.get("discovery_source", "")).startswith("mcp:")
+    assert body.get("mcp_run", {}).get("status") == "ok"
+
+    bad_payload_stub = tmp_path / "mcp_discover_bad_payload.py"
+    bad_payload_stub.write_text(
+        (
+            "import json\n"
+            "import sys\n"
+            "while True:\n"
+            "    line = sys.stdin.readline()\n"
+            "    if not line:\n"
+            "        break\n"
+            "    msg = json.loads(line)\n"
+            "    method = msg.get('method')\n"
+            "    req_id = msg.get('id')\n"
+            "    if method == 'initialize':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'protocolVersion':'2025-12-11','capabilities':{'tools':{}},'serverInfo':{'name':'stub','version':'0.1.0'}}}\n"
+            "    elif method == 'tools/list':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'tools':[{'name':'find_jobs'}]}}\n"
+            "    elif method == 'tools/call':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'jobs':[{'title':'Principal SDET','apply_url':'https://jobs.example/1'}]}}\n"
+            "    else:\n"
+            "        continue\n"
+            "    sys.stdout.write(json.dumps(out)+'\\n')\n"
+            "    sys.stdout.flush()\n"
+        ),
+        encoding="utf-8",
+    )
+    cfg.mcp_servers["bjs"] = MCPServerConfig(
+        enabled=True,
+        command=sys.executable,
+        args=[str(bad_payload_stub)],
+        allowed_roles=["job-discovery-triage"],
+        allowed_phases=["discover"],
+        allowed_tools=["find_jobs"],
+    )
+    cfg.mcp_integration.mode = "best_effort"
+    cfg_bad = tmp_path / "config_bad_payload.yaml"
+    cfg_bad.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    app_bad = create_app(
+        config_path=cfg_bad,
+        dry_run=True,
+        db_path_override=tmp_path / "mcp_discover_bad_payload.db",
+    )
+    client_bad = TestClient(app_bad)
+    bad_res = client_bad.post("/api/jobs/discover", json={"portal": "direct_ats"})
+    assert bad_res.status_code == 200
+    bad_body = bad_res.json()
+    assert bad_body.get("discovery_source") == "native_fallback"
+    assert bad_body.get("mcp_run", {}).get("status") == "protocol_error"
+    assert "Invalid MCP discovery payload" in str(bad_body.get("mcp_run", {}).get("message", ""))
+
+    fail_stub = tmp_path / "mcp_discover_fail.py"
+    fail_stub.write_text(
+        (
+            "import json\n"
+            "import sys\n"
+            "while True:\n"
+            "    line = sys.stdin.readline()\n"
+            "    if not line:\n"
+            "        break\n"
+            "    msg = json.loads(line)\n"
+            "    method = msg.get('method')\n"
+            "    req_id = msg.get('id')\n"
+            "    if method == 'initialize':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'protocolVersion':'2025-12-11','capabilities':{'tools':{}},'serverInfo':{'name':'stub','version':'0.1.0'}}}\n"
+            "    elif method == 'tools/list':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'tools':[{'name':'find_jobs'}]}}\n"
+            "    elif method == 'tools/call':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'error':{'code':-32602,'message':'boom'}}\n"
+            "    else:\n"
+            "        continue\n"
+            "    sys.stdout.write(json.dumps(out)+'\\n')\n"
+            "    sys.stdout.flush()\n"
+        ),
+        encoding="utf-8",
+    )
+    cfg.mcp_servers["bjs"] = MCPServerConfig(
+        enabled=True,
+        command=sys.executable,
+        args=[str(fail_stub)],
+        allowed_roles=["job-discovery-triage"],
+        allowed_phases=["discover"],
+        allowed_tools=["find_jobs"],
+    )
+
+    cfg.mcp_integration.mode = "best_effort"
+    cfg_best = tmp_path / "config_best.yaml"
+    cfg_best.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    app_best = create_app(
+        config_path=cfg_best,
+        dry_run=True,
+        db_path_override=tmp_path / "mcp_discover_best.db",
+    )
+    client_best = TestClient(app_best)
+    best_res = client_best.post("/api/jobs/discover", json={"portal": "direct_ats"})
+    assert best_res.status_code == 200
+    best_body = best_res.json()
+    assert best_body.get("discovery_source") == "native_fallback"
+    assert best_body.get("mcp_run", {}).get("status") in {"protocol_error", "connection_failed", "timeout"}
+
+    cfg.mcp_integration.mode = "fail_closed"
+    cfg_fail = tmp_path / "config_fail.yaml"
+    cfg_fail.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    app_fail = create_app(
+        config_path=cfg_fail,
+        dry_run=True,
+        db_path_override=tmp_path / "mcp_discover_fail.db",
+    )
+    client_fail = TestClient(app_fail)
+    fail_res = client_fail.post("/api/jobs/discover", json={"portal": "direct_ats"})
+    assert fail_res.status_code == 400
+    assert "MCP discovery failed" in fail_res.text or "fail_closed" in fail_res.text
+
+
+def test_discover_parses_mcp_content_wrapped_json_and_persists_source(tmp_path: Path):
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    wrapped_stub = tmp_path / "mcp_discover_wrapped.py"
+    wrapped_stub.write_text(
+        (
+            "import json\n"
+            "import sys\n"
+            "while True:\n"
+            "    line = sys.stdin.readline()\n"
+            "    if not line:\n"
+            "        break\n"
+            "    msg = json.loads(line)\n"
+            "    method = msg.get('method')\n"
+            "    req_id = msg.get('id')\n"
+            "    if method == 'initialize':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'protocolVersion':'2025-12-11','capabilities':{'tools':{}},'serverInfo':{'name':'stub','version':'0.1.0'}}}\n"
+            "    elif method == 'tools/list':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'tools':[{'name':'find_jobs'}]}}\n"
+            "    elif method == 'tools/call':\n"
+            "        payload={'jobs':[{'title':'QE Lead','company':'Wrapped Co','apply_url':'https://jobs.example/wrapped','location':'Remote','source':'linkedin'}]}\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'content':[{'type':'text','text':json.dumps(payload)}]}}\n"
+            "    else:\n"
+            "        continue\n"
+            "    sys.stdout.write(json.dumps(out)+'\\n')\n"
+            "    sys.stdout.flush()\n"
+        ),
+        encoding="utf-8",
+    )
+    cfg.mcp_servers["bjs"] = MCPServerConfig(
+        enabled=True,
+        command=sys.executable,
+        args=[str(wrapped_stub)],
+        allowed_roles=["job-discovery-triage"],
+        allowed_phases=["discover"],
+        allowed_tools=["find_jobs"],
+    )
+    cfg.mcp_integration.enabled = True
+    cfg.mcp_integration.mode = "best_effort"
+    cfg.mcp_integration.server_id = "bjs"
+    cfg.mcp_integration.preferred_tool = "find_jobs"
+    cfg_copy = tmp_path / "config_wrapped.yaml"
+    cfg_copy.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+
+    app = create_app(config_path=cfg_copy, dry_run=True, db_path_override=tmp_path / "mcp_wrapped.db")
+    client = TestClient(app)
+    res = client.post("/api/jobs/discover", json={"portal": "direct_ats"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body.get("discovery_source", "").startswith("mcp:")
+    detail = client.get(f"/api/jobs/{body['job_id']}").json().get("job", {})
+    assert str(detail.get("discovery_source", "")).startswith("mcp:")
+    assert detail.get("mcp_run", {}).get("tool") == "find_jobs"
+
+
+def test_discover_with_mcp_disabled_uses_native_source(tmp_path: Path):
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.mcp_integration.enabled = False
+    cfg_copy = tmp_path / "config_native.yaml"
+    cfg_copy.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    app = create_app(config_path=cfg_copy, dry_run=True, db_path_override=tmp_path / "native_discover.db")
+    client = TestClient(app)
+    res = client.post("/api/jobs/discover", json={"portal": "direct_ats"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body.get("discovery_source") == "native"
+    detail = client.get(f"/api/jobs/{body['job_id']}").json().get("job", {})
+    assert detail.get("discovery_source") == "native"
+    assert detail.get("mcp_run", {}) == {}
+
+
+def test_discover_fail_closed_returns_policy_block_error(tmp_path: Path):
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    stub = tmp_path / "mcp_policy_stub.py"
+    stub.write_text(
+        (
+            "import json\n"
+            "import sys\n"
+            "while True:\n"
+            "    line = sys.stdin.readline()\n"
+            "    if not line:\n"
+            "        break\n"
+            "    msg = json.loads(line)\n"
+            "    if msg.get('method') == 'initialize':\n"
+            "        out={'jsonrpc':'2.0','id':msg.get('id'),'result':{'protocolVersion':'2025-12-11','capabilities':{'tools':{}},'serverInfo':{'name':'stub','version':'0.1.0'}}}\n"
+            "        sys.stdout.write(json.dumps(out)+'\\n')\n"
+            "        sys.stdout.flush()\n"
+            "    elif msg.get('method') == 'tools/list':\n"
+            "        out={'jsonrpc':'2.0','id':msg.get('id'),'result':{'tools':[{'name':'find_jobs'}]}}\n"
+            "        sys.stdout.write(json.dumps(out)+'\\n')\n"
+            "        sys.stdout.flush()\n"
+        ),
+        encoding="utf-8",
+    )
+    cfg.mcp_servers["bjs"] = MCPServerConfig(
+        enabled=True,
+        command=sys.executable,
+        args=[str(stub)],
+        allowed_roles=["job-discovery-triage"],
+        allowed_phases=["discover"],
+        allowed_tools=["plan_search"],
+    )
+    cfg.mcp_integration.enabled = True
+    cfg.mcp_integration.mode = "fail_closed"
+    cfg.mcp_integration.server_id = "bjs"
+    cfg.mcp_integration.preferred_tool = "find_jobs"
+    cfg_copy = tmp_path / "config_policy_block.yaml"
+    cfg_copy.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    app = create_app(config_path=cfg_copy, dry_run=True, db_path_override=tmp_path / "policy_block.db")
+    client = TestClient(app)
+    res = client.post("/api/jobs/discover", json={"portal": "direct_ats"})
+    assert res.status_code == 400
+    assert "policy" in res.text.lower()
+
+
+def test_discover_tier_gate_blocks_tier2_tool_when_disabled(tmp_path: Path):
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.mcp_integration.enabled = True
+    cfg.mcp_integration.mode = "best_effort"
+    cfg.mcp_integration.preferred_tool = "expand_boards"
+    cfg.mcp_integration.tier2_enabled = False
+    cfg.mcp_integration.tier3_enabled = False
+    cfg_copy = tmp_path / "config_tier2_off.yaml"
+    cfg_copy.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    app = create_app(config_path=cfg_copy, dry_run=True, db_path_override=tmp_path / "tier2_gate.db")
+    client = TestClient(app)
+    res = client.post("/api/jobs/discover", json={"portal": "direct_ats"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body.get("discovery_source") == "native_fallback"
+    assert body.get("mcp_run", {}).get("status") == "tier2_disabled"
+
+
+def test_discover_tier2_tool_runs_when_enabled(tmp_path: Path):
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    tier2_stub = tmp_path / "mcp_discover_tier2.py"
+    tier2_stub.write_text(
+        (
+            "import json\n"
+            "import sys\n"
+            "while True:\n"
+            "    line = sys.stdin.readline()\n"
+            "    if not line:\n"
+            "        break\n"
+            "    msg = json.loads(line)\n"
+            "    method = msg.get('method')\n"
+            "    req_id = msg.get('id')\n"
+            "    if method == 'initialize':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'protocolVersion':'2025-12-11','capabilities':{'tools':{}},'serverInfo':{'name':'stub','version':'0.1.0'}}}\n"
+            "    elif method == 'tools/list':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'tools':[{'name':'expand_boards'}]}}\n"
+            "    elif method == 'tools/call':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'jobs':[{'title':'QE Tier2','company':'Tier2 Co','apply_url':'https://jobs.example/t2','location':'Remote','source':'linkedin'}]}}\n"
+            "    else:\n"
+            "        continue\n"
+            "    sys.stdout.write(json.dumps(out)+'\\n')\n"
+            "    sys.stdout.flush()\n"
+        ),
+        encoding="utf-8",
+    )
+    cfg.mcp_servers["bjs"] = MCPServerConfig(
+        enabled=True,
+        command=sys.executable,
+        args=[str(tier2_stub)],
+        allowed_roles=["job-discovery-triage"],
+        allowed_phases=["discover"],
+        allowed_tools=["expand_boards"],
+    )
+    cfg.mcp_integration.enabled = True
+    cfg.mcp_integration.server_id = "bjs"
+    cfg.mcp_integration.preferred_tool = "expand_boards"
+    cfg.mcp_integration.tier2_enabled = True
+    cfg_copy = tmp_path / "config_tier2_on.yaml"
+    cfg_copy.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    app = create_app(config_path=cfg_copy, dry_run=True, db_path_override=tmp_path / "tier2_on.db")
+    client = TestClient(app)
+    res = client.post("/api/jobs/discover", json={"portal": "direct_ats"})
+    assert res.status_code == 200
+    body = res.json()
+    assert str(body.get("discovery_source", "")).startswith("mcp:")
+    assert body.get("mcp_run", {}).get("status") == "ok"
+
+
+def test_discover_persists_all_mcp_jobs_in_response_batch(tmp_path: Path):
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    batch_stub = tmp_path / "mcp_discover_batch.py"
+    batch_stub.write_text(
+        (
+            "import json\n"
+            "import sys\n"
+            "while True:\n"
+            "    line = sys.stdin.readline()\n"
+            "    if not line:\n"
+            "        break\n"
+            "    msg = json.loads(line)\n"
+            "    method = msg.get('method')\n"
+            "    req_id = msg.get('id')\n"
+            "    if method == 'initialize':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'protocolVersion':'2025-12-11','capabilities':{'tools':{}},'serverInfo':{'name':'stub','version':'0.1.0'}}}\n"
+            "    elif method == 'tools/list':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'tools':[{'name':'find_jobs'}]}}\n"
+            "    elif method == 'tools/call':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'jobs':[{'title':'QE 1','company':'Acme','apply_url':'https://jobs.example/1','location':'Remote','source':'linkedin'},{'title':'QE 2','company':'Acme','apply_url':'https://jobs.example/2','location':'Remote','source':'linkedin'}]}}\n"
+            "    else:\n"
+            "        continue\n"
+            "    sys.stdout.write(json.dumps(out)+'\\n')\n"
+            "    sys.stdout.flush()\n"
+        ),
+        encoding="utf-8",
+    )
+    cfg.mcp_servers["bjs"] = MCPServerConfig(
+        enabled=True,
+        command=sys.executable,
+        args=[str(batch_stub)],
+        allowed_roles=["job-discovery-triage"],
+        allowed_phases=["discover"],
+        allowed_tools=["find_jobs"],
+    )
+    cfg.mcp_integration.enabled = True
+    cfg.mcp_integration.server_id = "bjs"
+    cfg.mcp_integration.preferred_tool = "find_jobs"
+    cfg_copy = tmp_path / "config_batch.yaml"
+    cfg_copy.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    app = create_app(config_path=cfg_copy, dry_run=True, db_path_override=tmp_path / "mcp_batch.db")
+    client = TestClient(app)
+    res = client.post("/api/jobs/discover", json={"portal": "direct_ats"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body.get("mcp_run", {}).get("job_count") == 2
+    assert body.get("imported_count") == 2
+    assert len(body.get("additional_job_ids", [])) == 1
+    jobs = client.get("/api/jobs").json().get("jobs", [])
+    assert len(jobs) >= 2
+
+
+def test_discover_mcp_reliability_baseline(tmp_path: Path):
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    rel_stub = tmp_path / "mcp_discover_reliability.py"
+    rel_stub.write_text(
+        (
+            "import json\n"
+            "import sys\n"
+            "while True:\n"
+            "    line = sys.stdin.readline()\n"
+            "    if not line:\n"
+            "        break\n"
+            "    msg = json.loads(line)\n"
+            "    method = msg.get('method')\n"
+            "    req_id = msg.get('id')\n"
+            "    if method == 'initialize':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'protocolVersion':'2025-12-11','capabilities':{'tools':{}},'serverInfo':{'name':'stub','version':'0.1.0'}}}\n"
+            "    elif method == 'tools/list':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'tools':[{'name':'find_jobs'}]}}\n"
+            "    elif method == 'tools/call':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'jobs':[{'title':'QE Baseline','company':'Baseline Co','apply_url':'https://jobs.example/base','location':'Remote','source':'linkedin'}]}}\n"
+            "    else:\n"
+            "        continue\n"
+            "    sys.stdout.write(json.dumps(out)+'\\n')\n"
+            "    sys.stdout.flush()\n"
+        ),
+        encoding="utf-8",
+    )
+    cfg.mcp_servers["bjs"] = MCPServerConfig(
+        enabled=True,
+        command=sys.executable,
+        args=[str(rel_stub)],
+        allowed_roles=["job-discovery-triage"],
+        allowed_phases=["discover"],
+        allowed_tools=["find_jobs"],
+    )
+    cfg.mcp_integration.enabled = True
+    cfg.mcp_integration.server_id = "bjs"
+    cfg.mcp_integration.preferred_tool = "find_jobs"
+    cfg_copy = tmp_path / "config_rel.yaml"
+    cfg_copy.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    app = create_app(config_path=cfg_copy, dry_run=True, db_path_override=tmp_path / "reliability.db")
+    client = TestClient(app)
+    statuses: list[str] = []
+    latencies: list[int] = []
+    wall_times: list[float] = []
+    for _ in range(10):
+        t0 = time.perf_counter()
+        res = client.post("/api/jobs/discover", json={"portal": "direct_ats"})
+        wall_times.append((time.perf_counter() - t0) * 1000)
+        assert res.status_code == 200
+        body = res.json()
+        statuses.append(str(body.get("mcp_run", {}).get("status", "")))
+        latencies.append(int(body.get("mcp_run", {}).get("latency_ms", 0)))
+
+    success_ratio = sum(1 for s in statuses if s == "ok") / len(statuses)
+    p95_wall = sorted(wall_times)[int(len(wall_times) * 0.95) - 1]
+    assert success_ratio >= 0.95
+    assert p95_wall < 2500
+    assert max(latencies) > 0
 
 
 def test_9router_key_probe_checks_chat_completions_auth(tmp_path: Path, monkeypatch):

@@ -907,6 +907,17 @@ export const DiscoveryTab: React.FC<Props> = ({
                     <span>•</span>
                     <span>Portal: {job.portal}</span>
                     <span>•</span>
+                    <span>Source: {job.discovery_source || "native"}</span>
+                    {job.mcp_run?.tool && (
+                      <>
+                        <span>•</span>
+                        <span>
+                          MCP: {job.mcp_run.tool} [{job.mcp_run.status || "ok"}]
+                          {typeof job.mcp_run.latency_ms === "number" ? ` ${job.mcp_run.latency_ms}ms` : ""}
+                        </span>
+                      </>
+                    )}
+                    <span>•</span>
                     <span>
                       Verdict: <strong className="text-slate-200">{job.verdict}</strong>
                     </span>

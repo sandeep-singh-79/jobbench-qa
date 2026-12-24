@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urljoin
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -20,6 +21,8 @@ from bs4 import BeautifulSoup
 from src.config import (
     REPO_ROOT,
     AppConfig,
+    MCPPolicyError,
+    call_mcp_tool,
     ensure_within_dir,
     load_config,
     resolve_path,
@@ -192,6 +195,8 @@ def _evaluate_discovered_job(
     discovery_date: str = "",
     expiry_date: str = "",
     skip_llm_if_duplicate: bool = False,
+    discovery_source: str = "native",
+    mcp_run: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a single ScrapedJob through O(1) dedup, fitment triage, escalation, and SQLite persistence."""
     dup = db.find_duplicate(
@@ -235,6 +240,10 @@ def _evaluate_discovered_job(
                 "watchouts": json.loads(dup.get("watchouts_json", "[]") or "[]")
                 if isinstance(dup.get("watchouts_json"), str)
                 else list(dup.get("watchouts", [])),
+                "discovery_source": str(dup.get("discovery_source") or discovery_source),
+                "mcp_run": json.loads(dup.get("mcp_run_json", "{}") or "{}")
+                if isinstance(dup.get("mcp_run_json"), str)
+                else (mcp_run or {}),
             }
 
     ats_platform = _detect_ats_platform(scraped.url, scraped.jd_text)
@@ -351,6 +360,8 @@ def _evaluate_discovered_job(
             "archetype": choose_archetype(
                 {"title": scraped.title, "jd_text": scraped.jd_text}, cfg.candidate.archetypes
             ),
+            "discovery_source": discovery_source,
+            "mcp_run": mcp_run or {},
         }
     )
     db.log_step_run("discover", "ok", f"Score {fit_score}/10 | {verdict}", job_id=job_id)
@@ -383,6 +394,8 @@ def _evaluate_discovered_job(
         "advisor_escalated": should_escalate,
         "advisor_notes": advisor_advice,
         "watchouts": watchouts,
+        "discovery_source": discovery_source,
+        "mcp_run": mcp_run or {},
     }
 
 
@@ -404,6 +417,8 @@ def run_discover(
     if cfg.google_drive.drive_native and not drive.dry_run:
         drive.fetch_master_prompt()
     scraped: ScrapedJob | None = None
+    mcp_summary: dict[str, Any] | None = None
+    mcp_scraped_jobs: list[ScrapedJob] = []
 
     if url and not jd_text:
         p_name = portal or "direct_ats"
@@ -432,29 +447,105 @@ def run_discover(
         )
     else:
         target_portal = portal or "direct_ats"
+        mcp_scraped_jobs, mcp_summary = _discover_via_mcp(
+            cfg=cfg,
+            portal=target_portal,
+            title=title,
+            company=company,
+            location=location,
+        )
+        scraped = mcp_scraped_jobs[0] if mcp_scraped_jobs else None
         sample_html = REPO_ROOT / "examples" / "sample_portal.html"
-        if router.dry_run and sample_html.exists():
+        if scraped is None and router.dry_run and sample_html.exists():
             scraped = Bs4Scraper().scrape_job(
                 url_or_path=str(sample_html),
                 portal=target_portal,
                 fallback_company=company or "Acme Cloud Systems",
                 fallback_title=title or "Principal Test Architect",
             )
-        else:
+            if mcp_summary and mcp_summary.get("used") and mcp_summary.get("status") != "ok":
+                mcp_summary["fallback"] = "native_dry_run_sample"
+                get_subtask_logger(cfg.storage.log_file).log(
+                    "mcp_call",
+                    step="discover",
+                    status="error",
+                    details={
+                        "server": cfg.mcp_integration.server_id,
+                        "tool_name": mcp_summary.get("tool"),
+                        "status": mcp_summary.get("status"),
+                        "fallback": mcp_summary["fallback"],
+                        "mode": cfg.mcp_integration.mode,
+                    },
+                )
+        elif scraped is None:
             p_cfg = cfg.portals.get(target_portal)
             urls = p_cfg.search_urls if p_cfg else []
             if not urls:
                 raise ValueError(f"No search_urls configured for portal '{target_portal}', and no --url/--jd-text provided.")
             scraped = EgoLiteScraper(cfg, dry_run=router.dry_run).scrape_job(url=urls[0], portal=target_portal)
+            if mcp_summary and mcp_summary.get("used") and mcp_summary.get("status") != "ok":
+                mcp_summary["fallback"] = "native_portal_scrape"
+                get_subtask_logger(cfg.storage.log_file).log(
+                    "mcp_call",
+                    step="discover",
+                    status="error",
+                    details={
+                        "server": cfg.mcp_integration.server_id,
+                        "tool_name": mcp_summary.get("tool"),
+                        "status": mcp_summary.get("status"),
+                        "fallback": mcp_summary["fallback"],
+                        "mode": cfg.mcp_integration.mode,
+                    },
+                )
 
     assert scraped is not None
-    return _evaluate_discovered_job(
+    discovery_source = "native"
+    if mcp_summary is not None:
+        if mcp_summary.get("status") == "ok":
+            discovery_source = f"mcp:{cfg.mcp_integration.server_id}:{mcp_summary.get('tool')}"
+        elif mcp_summary.get("used"):
+            discovery_source = "native_fallback"
+    persisted_mcp_run = (
+        mcp_summary
+        if mcp_summary is not None and (mcp_summary.get("used") or mcp_summary.get("status") == "ok")
+        else None
+    )
+    tracker_rows = drive.fetch_existing_tracker_rows()
+    out = _evaluate_discovered_job(
         scraped,
         cfg=cfg,
         db=db,
         router=router,
         drive=drive,
+        tracker_rows=tracker_rows,
+        discovery_source=discovery_source,
+        mcp_run=persisted_mcp_run,
     )
+    if mcp_summary is not None and mcp_summary.get("status") == "ok":
+        extra_ids: list[int] = []
+        for extra_job in mcp_scraped_jobs[1:]:
+            ev = _evaluate_discovered_job(
+                extra_job,
+                cfg=cfg,
+                db=db,
+                router=router,
+                drive=drive,
+                tracker_rows=tracker_rows,
+                discovery_source=discovery_source,
+                mcp_run=persisted_mcp_run,
+                skip_llm_if_duplicate=True,
+            )
+            extra_ids.append(int(ev["job_id"]))
+        out["additional_job_ids"] = extra_ids
+        out["imported_count"] = 1 + len(extra_ids)
+    elif "imported_count" not in out:
+        out["imported_count"] = 1
+    if mcp_summary is not None:
+        out["mcp_run"] = mcp_summary
+        out["discovery_source"] = discovery_source
+    else:
+        out["discovery_source"] = "native"
+    return out
 
 
 def _parse_batch_findings_fallback(raw_text: str) -> list[dict[str, str]]:
@@ -529,6 +620,186 @@ def _parse_batch_findings_fallback(raw_text: str) -> list[dict[str, str]]:
             }
         )
     return items[:25]
+
+
+def _extract_mcp_jobs(result: dict[str, Any]) -> list[dict[str, Any]]:
+    jobs = result.get("jobs")
+    if isinstance(jobs, list):
+        return [j for j in jobs if isinstance(j, dict)]
+    results = result.get("results")
+    if isinstance(results, list):
+        return [j for j in results if isinstance(j, dict)]
+    content = result.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            text = item.get("text")
+            if isinstance(text, str) and text.strip().startswith(("{", "[")):
+                try:
+                    decoded = json.loads(text)
+                except ValueError:
+                    continue
+                if isinstance(decoded, dict) and isinstance(decoded.get("jobs"), list):
+                    return [j for j in decoded["jobs"] if isinstance(j, dict)]
+                if isinstance(decoded, list):
+                    return [j for j in decoded if isinstance(j, dict)]
+    return []
+
+
+def _map_mcp_discovery_job(
+    payload: dict[str, Any],
+    *,
+    server_id: str,
+    tool_name: str,
+) -> ScrapedJob:
+    job_url = str(payload.get("apply_url") or payload.get("url") or payload.get("link") or "").strip()
+    job_title = sanitize_untrusted_text(str(payload.get("title") or "").strip())
+    job_company = sanitize_untrusted_text(str(payload.get("company") or "").strip())
+    job_loc = sanitize_untrusted_text(str(payload.get("location") or "Unspecified"))
+    posted_date = str(payload.get("posted_at") or payload.get("posted_date") or "").strip()
+    source = str(payload.get("source") or "").strip()
+    if not job_url or not job_title or not job_company or (not posted_date and not source):
+        raise ValueError(
+            "Invalid MCP discovery payload: requires url/apply_url, title, company, and posted_date or source."
+        )
+    job_desc = sanitize_untrusted_text(
+        str(payload.get("snippet") or payload.get("content") or payload.get("description") or "MCP discovery import.")
+    )
+    return ScrapedJob(
+        title=job_title,
+        company=job_company,
+        location=job_loc,
+        work_mode=infer_work_mode(job_loc, job_desc),
+        portal=f"mcp:{server_id}",
+        url=job_url,
+        jd_text=job_desc,
+        external_id=str(payload.get("id") or ""),
+        verification_status="Active (MCP Discovery)",
+        driver_used=f"mcp:{server_id}:{tool_name}",
+        posted_date=posted_date or source,
+    )
+
+
+def _discover_via_mcp(
+    *,
+    cfg: AppConfig,
+    portal: str,
+    title: str | None,
+    company: str | None,
+    location: str | None,
+) -> tuple[list[ScrapedJob], dict[str, Any]]:
+    integration = cfg.mcp_integration
+    summary: dict[str, Any] = {
+        "enabled": integration.enabled,
+        "mode": integration.mode,
+        "server": integration.server_id,
+        "used": False,
+        "status": "disabled",
+        "tool": integration.preferred_tool,
+        "message": "",
+        "correlation_id": "",
+    }
+    if not integration.enabled:
+        return [], summary
+    if not integration.tier1_enabled:
+        summary["used"] = True
+        summary["status"] = "tier1_disabled"
+        summary["message"] = "Tier1 MCP discovery tools are disabled."
+        return [], summary
+    allowed_portals = {p.strip().lower() for p in integration.allowed_portals if p.strip()}
+    if allowed_portals and portal.lower() not in allowed_portals:
+        summary["used"] = True
+        summary["status"] = "portal_not_allowed"
+        summary["message"] = f"Portal '{portal}' is not in MCP integration allowed_portals."
+        return [], summary
+
+    correlation_id = str(uuid4())
+    summary["correlation_id"] = correlation_id
+    tool_name = integration.preferred_tool.strip() or "find_jobs"
+    tier1_tools = {"plan_search", "find_jobs", "verify_jobs"}
+    tier2_tools = {
+        "expand_boards",
+        "list_sources",
+        "catalog_boards",
+        "scan_site",
+        "expand_career_page",
+        "vendor_search",
+        "refine_search",
+        "discover_wellfound",
+    }
+    tier3_tools = {"deep_sweep", "sweep_results", "cancel_sweep", "discover_hacker_news", "discover_bluesky"}
+    if tool_name in tier2_tools and not integration.tier2_enabled:
+        summary["used"] = True
+        summary["status"] = "tier2_disabled"
+        summary["message"] = f"Tool '{tool_name}' is Tier 2 and disabled in mcp_integration."
+        return [], summary
+    if tool_name in tier3_tools and not integration.tier3_enabled:
+        summary["used"] = True
+        summary["status"] = "tier3_disabled"
+        summary["message"] = f"Tool '{tool_name}' is Tier 3 and disabled in mcp_integration."
+        return [], summary
+    if tool_name not in tier1_tools | tier2_tools | tier3_tools:
+        summary["used"] = True
+        summary["status"] = "unknown_tool_tier"
+        summary["message"] = f"Tool '{tool_name}' is not recognized in MCP integration tier map."
+        return [], summary
+    args = {
+        "roles": [title or cfg.candidate.target_roles[0] if cfg.candidate.target_roles else "Test Architect"],
+        "keywords": [],
+        "location": location or "Remote",
+        "freshness_hours": 24,
+        "limit": 10,
+    }
+    try:
+        call = call_mcp_tool(
+            server_name=integration.server_id,
+            cfg=cfg,
+            tool_name=tool_name,
+            arguments=args,
+            role="job-discovery-triage",
+            phase="discover",
+            correlation_id=correlation_id,
+        )
+    except MCPPolicyError as exc:
+        summary.update({"used": True, "status": "policy_blocked", "message": str(exc)})
+        if integration.mode == "fail_closed":
+            raise RuntimeError(f"MCP discovery blocked by policy ({exc.reason_code}): {exc}") from exc
+        return [], summary
+
+    summary.update(
+        {
+            "used": True,
+            "status": call.get("status", "connection_failed"),
+            "message": str(call.get("message", "")),
+            "tool": call.get("tool_name", tool_name),
+            "latency_ms": call.get("latency_ms", 0),
+        }
+    )
+    if not call.get("ok"):
+        if integration.mode == "fail_closed":
+            raise RuntimeError(f"MCP discovery failed [{summary['status']}]: {summary['message']}")
+        return [], summary
+
+    jobs = _extract_mcp_jobs(call.get("result") or {})
+    if not jobs:
+        summary["status"] = "no_results"
+        summary["message"] = "MCP returned no jobs."
+        if integration.mode == "fail_closed":
+            raise RuntimeError("MCP discovery returned no jobs in fail_closed mode.")
+        return [], summary
+
+    try:
+        mapped = [_map_mcp_discovery_job(job, server_id=integration.server_id, tool_name=tool_name) for job in jobs]
+    except ValueError as exc:
+        summary["status"] = "protocol_error"
+        summary["message"] = str(exc)
+        if integration.mode == "fail_closed":
+            raise RuntimeError(f"MCP discovery payload invalid: {exc}") from exc
+        return [], summary
+    summary["status"] = "ok"
+    summary["job_count"] = len(mapped)
+    return mapped, summary
 
 
 def run_log_surfaced_to_reports(

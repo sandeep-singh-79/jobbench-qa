@@ -25,6 +25,9 @@ HIGH_VALUE_EVENTS = frozenset(
         "drive_sync",
         "portal_prefill",
         "credential_test",
+        "mcp_server_test",
+        "mcp_call",
+        "mcp_policy_block",
     }
 )
 

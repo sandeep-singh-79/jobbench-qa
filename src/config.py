@@ -5,18 +5,25 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import subprocess
+import threading
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Literal
 
 import httpx
 import yaml
 from dotenv import dotenv_values
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = REPO_ROOT / "config" / "config.yaml"
 EXAMPLE_CONFIG_PATH = REPO_ROOT / "config" / "config.example.yaml"
 DEFAULT_ENV_PATH = REPO_ROOT / ".env"
+_CONFIG_WRITE_LOCK = threading.Lock()
 
 
 class ProviderConfig(BaseModel):
@@ -137,6 +144,72 @@ class PortalConfig(BaseModel):
     allow_submit: bool = False
 
 
+class MCPServerConfig(BaseModel):
+    enabled: bool = True
+    transport: Literal["stdio"] = "stdio"
+    command: str = ""
+    args: list[str] = Field(default_factory=list)
+    cwd: str = ""
+    env_refs: list[str] = Field(default_factory=list)
+    allowed_roles: list[str] = Field(default_factory=list)
+    allowed_phases: list[str] = Field(default_factory=lambda: ["discover"])
+    allowed_tools: list[str] = Field(default_factory=list)
+    timeout_seconds: float = 10.0
+    max_output_bytes: int = 200000
+    search_provider_order: list[str] = Field(
+        default_factory=lambda: ["tavily", "firecrawl", "serpapi", "searxng"]
+    )
+    failover_status_codes: dict[str, list[int | str]] = Field(
+        default_factory=lambda: {
+            "tavily": [429, 432, 433, "5xx"],
+            "firecrawl": [402, 429, "5xx"],
+            "serpapi": [429, "5xx"],
+            "searxng": [],
+        }
+    )
+    failover_on_empty_results: bool = False
+    firecrawl_max_limit: int = 10
+    provider_monthly_search_caps: dict[str, int] = Field(
+        default_factory=lambda: {
+            "tavily": 1500,
+            "firecrawl": 500,
+            "serpapi": 50,
+            "searxng": 0,
+        }
+    )
+    searxng_url_env: str = "SEARXNG_URL"
+    require_searxng_json: bool = True
+
+    @model_validator(mode="after")
+    def _validate_policy(self) -> MCPServerConfig:
+        known_phases = {"discover", "generate", "review", "sync", "prefill", "escalate"}
+        invalid_phases = [v for v in self.allowed_phases if v.strip() and v.strip().lower() not in known_phases]
+        if invalid_phases:
+            raise ValueError(f"Unknown MCP allowed_phases value(s): {', '.join(sorted(set(invalid_phases)))}.")
+        if any(v.strip() == "*" for v in [*self.allowed_roles, *self.allowed_phases, *self.allowed_tools]):
+            raise ValueError("Wildcard '*' is not allowed in MCP policy allowlists.")
+        if not self.enabled:
+            return self
+        if not self.allowed_roles:
+            raise ValueError("Enabled MCP server requires allowed_roles (deny-by-default).")
+        if not self.allowed_phases:
+            raise ValueError("Enabled MCP server requires allowed_phases (deny-by-default).")
+        if not self.allowed_tools:
+            raise ValueError("Enabled MCP server requires allowed_tools (deny-by-default).")
+        return self
+
+
+class MCPIntegrationConfig(BaseModel):
+    enabled: bool = False
+    mode: Literal["fail_closed", "best_effort"] = "best_effort"
+    server_id: str = "briansjobsearch"
+    preferred_tool: str = "find_jobs"
+    allowed_portals: list[str] = Field(default_factory=lambda: ["direct_ats"])
+    tier1_enabled: bool = True
+    tier2_enabled: bool = True
+    tier3_enabled: bool = False
+
+
 class GoogleDriveConfig(BaseModel):
     master_prompt_title: str = "Daily_Job_Application_Master_Prompt.md"
     master_prompt_id_env: str = "GDRIVE_MASTER_PROMPT_ID"
@@ -196,22 +269,33 @@ class AppConfig(BaseModel):
     review_gate: ReviewGateConfig = Field(default_factory=ReviewGateConfig)
     candidate: CandidateConfig = Field(default_factory=CandidateConfig)
     portals: dict[str, PortalConfig] = Field(default_factory=dict)
+    mcp_servers: dict[str, MCPServerConfig] = Field(default_factory=dict)
+    mcp_integration: MCPIntegrationConfig = Field(default_factory=MCPIntegrationConfig)
     google_drive: GoogleDriveConfig = Field(default_factory=GoogleDriveConfig)
 
 
 def load_env_dict(env_path: Path | None = None) -> dict[str, str]:
     """Load merged environment variables without mutating process env unnecessarily."""
     merged: dict[str, str] = {}
-    hermes_env = Path.home() / ".hermes" / ".env"
-    if hermes_env.exists():
-        for k, v in dotenv_values(hermes_env).items():
-            if v is not None:
-                merged[k] = v
+    try:
+        hermes_env = Path.home() / ".hermes" / ".env"
+    except OSError:
+        hermes_env = None
+    try:
+        if hermes_env is not None and hermes_env.exists():
+            for k, v in dotenv_values(hermes_env).items():
+                if v is not None:
+                    merged[k] = v
+    except OSError:
+        pass
     target_env = env_path or DEFAULT_ENV_PATH
-    if target_env.exists():
-        for k, v in dotenv_values(target_env).items():
-            if v is not None:
-                merged[k] = v
+    try:
+        if target_env.exists():
+            for k, v in dotenv_values(target_env).items():
+                if v is not None:
+                    merged[k] = v
+    except OSError:
+        pass
     for k, v in os.environ.items():
         merged[k] = v
     return merged
@@ -275,10 +359,22 @@ def probe_9router(base_url: str = "http://localhost:20128/v1", timeout: float = 
 
 
 def _read_single_dotenv_key(env_file: Path, key: str) -> str:
-    if not key or not env_file.exists():
+    if not key:
         return ""
-    values = dotenv_values(env_file)
+    try:
+        if not env_file.exists():
+            return ""
+        values = dotenv_values(env_file)
+    except OSError:
+        return ""
     return (values.get(key) or "").strip()
+
+
+def _hermes_env_file() -> Path | None:
+    try:
+        return Path.home() / ".hermes" / ".env"
+    except OSError:
+        return None
 
 
 def resolve_provider_api_key(
@@ -314,9 +410,11 @@ def resolve_provider_api_key(
     if dotenv_val:
         return dotenv_val, "dotenv"
 
-    hermes_val = _read_single_dotenv_key(Path.home() / ".hermes" / ".env", prov.key_env)
-    if hermes_val:
-        return hermes_val, "hermes_env"
+    hermes_env = _hermes_env_file()
+    if hermes_env is not None:
+        hermes_val = _read_single_dotenv_key(hermes_env, prov.key_env)
+        if hermes_val:
+            return hermes_val, "hermes_env"
 
     return "", "none"
 
@@ -357,6 +455,76 @@ def check_provider_health(cfg: AppConfig, env_path: Path | None = None) -> dict[
             "reachable": reachable,
             "ready": ready,
             "models": live_models if live_models else prov.models,
+        }
+    return status
+
+
+def _normalize_env_key(key: str) -> str:
+    clean = key.strip().upper()
+    if not clean:
+        raise ValueError("Environment key is required.")
+    if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", clean):
+        raise ValueError("Environment key must match [A-Z_][A-Z0-9_]*.")
+    return clean
+
+
+def _mcp_env_alias(env_key: str) -> str:
+    return f"mcp_env::{env_key}"
+
+
+def resolve_mcp_env_key(
+    env_key: str,
+    cfg: AppConfig,
+    env_path: Path | None = None,
+) -> tuple[str, str]:
+    """Resolve a generic MCP env var value from shell, encrypted vault alias, or dotenv sources."""
+    from src.vault import VaultLockedError, get_vault_provider_index, get_vault_provider_key
+
+    key = _normalize_env_key(env_key)
+    shell_val = (os.environ.get(key, "") or "").strip()
+    if shell_val:
+        return shell_val, "shell_env"
+
+    alias = _mcp_env_alias(key)
+    try:
+        vault_val = get_vault_provider_key(cfg, alias)
+        if vault_val:
+            return str(vault_val).strip(), "encrypted_vault"
+    except VaultLockedError:
+        if alias in get_vault_provider_index(cfg):
+            return "", "encrypted_vault_locked"
+
+    target_env = env_path or DEFAULT_ENV_PATH
+    dotenv_val = _read_single_dotenv_key(target_env, key)
+    if dotenv_val:
+        return dotenv_val, "dotenv"
+
+    hermes_env = _hermes_env_file()
+    if hermes_env is not None:
+        hermes_val = _read_single_dotenv_key(hermes_env, key)
+        if hermes_val:
+            return hermes_val, "hermes_env"
+    return "", "none"
+
+
+def check_mcp_env_key_health(cfg: AppConfig, env_path: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Return non-secret MCP env key readiness for keys referenced by configured MCP servers."""
+    keys: set[str] = set()
+    for server in cfg.mcp_servers.values():
+        for ref in server.env_refs:
+            if ref.strip():
+                keys.add(_normalize_env_key(ref))
+    status: dict[str, dict[str, Any]] = {}
+    for key in sorted(keys):
+        val, source = resolve_mcp_env_key(key, cfg, env_path=env_path)
+        status[key] = {
+            "key_status": (
+                "LOCKED"
+                if source == "encrypted_vault_locked"
+                else ("SET" if bool(val) else "NOT SET")
+            ),
+            "key_source": source,
+            "ready": bool(val) and source != "encrypted_vault_locked",
         }
     return status
 
@@ -572,9 +740,166 @@ def upsert_portal_config(
 
     cfg.portals[slug] = portal_cfg
     target = config_path or DEFAULT_CONFIG_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    _persist_config_yaml_atomic(cfg, target)
     return slug, cfg
+
+
+def normalize_slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9_]+", "_", name.strip().lower()).strip("_")
+
+
+def _normalize_slug(name: str) -> str:
+    return normalize_slug(name)
+
+
+def _persist_config_yaml_atomic(cfg: AppConfig, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    rendered = yaml.safe_dump(cfg.model_dump(), sort_keys=False)
+    with _CONFIG_WRITE_LOCK:
+        tmp_path: Path | None = None
+        try:
+            with NamedTemporaryFile("w", encoding="utf-8", delete=False, dir=str(target.parent)) as tmp:
+                tmp.write(rendered)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                tmp_path = Path(tmp.name)
+            os.replace(tmp_path, target)
+        except OSError:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
+
+
+def _is_allowed_mcp_command(command: str) -> bool:
+    base = Path(command.strip()).name.lower()
+    if not base:
+        return False
+    if base in {"npx", "node", "uvx"}:
+        return True
+    return bool(re.fullmatch(r"python(\d+(\.\d+)?)?", base))
+
+
+def _validate_mcp_args(command: str, args: list[str]) -> None:
+    base = Path(command.strip()).name.lower()
+    if any(not a.strip() for a in args):
+        raise ValueError("MCP args cannot contain empty values.")
+    if any(not re.fullmatch(r"[-@A-Za-z0-9_./:=]+", a) for a in args):
+        raise ValueError("MCP args contain unsupported characters.")
+    if base.startswith("python"):
+        lowered = [a.lower().strip() for a in args]
+        if any(v == "-c" or v == "--command" or v.startswith(("-c", "--command=")) for v in lowered):
+            raise ValueError("Inline python command execution (-c/--command) is not allowed for MCP config.")
+    if base == "node":
+        lowered = [a.lower().strip() for a in args]
+        if any(
+            v == "-e"
+            or v == "--eval"
+            or v == "-p"
+            or v == "--print"
+            or v.startswith(("-e", "--eval=", "-p", "--print="))
+            for v in lowered
+        ):
+            raise ValueError("Inline node evaluation flags (-e/--eval/-p/--print) are not allowed for MCP config.")
+
+
+class MCPPolicyError(PermissionError):
+    """Permission error carrying structured MCP policy block metadata."""
+
+    def __init__(self, message: str, *, reason_code: str, correlation_id: str | None = None):
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.correlation_id = correlation_id
+
+
+def enforce_mcp_invocation_policy(
+    server_cfg: MCPServerConfig,
+    *,
+    role: str,
+    phase: str,
+    tool_name: str,
+    correlation_id: str | None = None,
+    on_block: Callable[[dict[str, Any]], None] | None = None,
+) -> None:
+    def _deny(reason_code: str, message: str) -> None:
+        payload = {
+            "reason_code": reason_code,
+            "correlation_id": correlation_id,
+            "role": role,
+            "phase": phase,
+            "tool_name": tool_name,
+        }
+        if on_block is not None:
+            on_block(payload)
+        raise MCPPolicyError(message, reason_code=reason_code, correlation_id=correlation_id)
+
+    if not server_cfg.enabled:
+        _deny("server_disabled", "MCP server is disabled.")
+    if role.strip().lower() not in {v.strip().lower() for v in server_cfg.allowed_roles if v.strip()}:
+        _deny("role_not_allowed", f"MCP invocation denied: role '{role}' is not allowed.")
+    if phase.strip().lower() not in {v.strip().lower() for v in server_cfg.allowed_phases if v.strip()}:
+        _deny("phase_not_allowed", f"MCP invocation denied: phase '{phase}' is not allowed.")
+    if tool_name.strip() not in {v.strip() for v in server_cfg.allowed_tools if v.strip()}:
+        _deny("tool_not_allowed", f"MCP invocation denied: tool '{tool_name}' is not allowlisted.")
+
+
+def upsert_mcp_server_config(
+    server_name: str,
+    server_cfg: MCPServerConfig,
+    cfg: AppConfig,
+    config_path: Path | None = None,
+) -> tuple[str, AppConfig]:
+    """Add or update an MCP server definition in local gitignored config.yaml."""
+    slug = _normalize_slug(server_name)
+    if not slug:
+        raise ValueError("Invalid MCP server id; use letters, digits, or underscores.")
+    if server_cfg.transport != "stdio":
+        raise ValueError("Only stdio MCP transport is supported in this release.")
+    if not server_cfg.command.strip():
+        raise ValueError("MCP stdio command is required.")
+    if any(c in server_cfg.command for c in ("\n", "\r")):
+        raise ValueError("MCP command must be a single line.")
+    if not _is_allowed_mcp_command(server_cfg.command):
+        raise ValueError("MCP command is not in the stdio allowlist (python*, node, npx, uvx).")
+    if any(any(c in arg for c in ("\n", "\r")) for arg in server_cfg.args):
+        raise ValueError("MCP args must be single-line values.")
+    _validate_mcp_args(server_cfg.command, server_cfg.args)
+    if server_cfg.timeout_seconds <= 0 or server_cfg.timeout_seconds > 120:
+        raise ValueError("MCP timeout_seconds must be between 0 and 120.")
+    if server_cfg.max_output_bytes < 4096 or server_cfg.max_output_bytes > 5_000_000:
+        raise ValueError("MCP max_output_bytes must be between 4096 and 5000000.")
+    _validate_search_provider_order(server_cfg.search_provider_order)
+    _validate_provider_monthly_search_caps(server_cfg.provider_monthly_search_caps)
+    if server_cfg.firecrawl_max_limit < 1 or server_cfg.firecrawl_max_limit > 10:
+        raise ValueError("MCP firecrawl_max_limit must be between 1 and 10.")
+    if _normalize_env_key(server_cfg.searxng_url_env) != "SEARXNG_URL":
+        raise ValueError("MCP searxng_url_env must be SEARXNG_URL in this release.")
+    if server_cfg.cwd.strip():
+        cwd = resolve_path(server_cfg.cwd)
+        if not cwd.exists() or not cwd.is_dir():
+            raise ValueError(f"MCP cwd does not exist or is not a directory: '{server_cfg.cwd}'.")
+
+    cfg.mcp_servers[slug] = server_cfg
+    target = config_path or DEFAULT_CONFIG_PATH
+    _persist_config_yaml_atomic(cfg, target)
+    return slug, cfg
+
+
+def delete_mcp_server_config(
+    server_name: str,
+    cfg: AppConfig,
+    config_path: Path | None = None,
+) -> bool:
+    """Delete an MCP server definition from local config.yaml."""
+    slug = _normalize_slug(server_name)
+    if slug not in cfg.mcp_servers:
+        return False
+    del cfg.mcp_servers[slug]
+    target = config_path or DEFAULT_CONFIG_PATH
+    _persist_config_yaml_atomic(cfg, target)
+    return True
 
 
 def delete_portal_config(
@@ -588,8 +913,7 @@ def delete_portal_config(
         return False
     del cfg.portals[slug]
     target = config_path or DEFAULT_CONFIG_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    _persist_config_yaml_atomic(cfg, target)
     return True
 
 
@@ -614,8 +938,7 @@ def save_google_backend(
         raise ValueError("Google backend must be 'auto', 'cli', or 'api'.")
     cfg.google_drive.backend = clean  # type: ignore[assignment]
     target = config_path or DEFAULT_CONFIG_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    _persist_config_yaml_atomic(cfg, target)
     return cfg
 
 
@@ -626,10 +949,766 @@ def redact_config_for_ui(cfg: AppConfig, env_path: Path | None = None) -> dict[s
 
     data = cfg.model_dump()
     data["provider_health"] = check_provider_health(cfg, env_path=env_path)
+    data["mcp_env_health"] = check_mcp_env_key_health(cfg, env_path=env_path)
     data["portal_credentials_status"] = check_portal_credentials_status(cfg, env_path=env_path)
     data["vault_status"] = get_vault_status(cfg, env_path=env_path)
     data["google_oauth_status"] = get_google_oauth_status(cfg)
     return data
+
+
+def _build_mcp_env(
+    *,
+    cfg: AppConfig,
+    env_refs: list[str],
+    env_path: Path | None = None,
+) -> dict[str, str]:
+    env = os.environ.copy()
+    for key in env_refs:
+        if not key.strip():
+            continue
+        value, source = resolve_mcp_env_key(key, cfg, env_path=env_path)
+        if source != "encrypted_vault_locked" and value:
+            env[_normalize_env_key(key)] = value
+    return env
+
+
+def _validate_search_provider_order(order: list[str]) -> list[str]:
+    cleaned = [str(v).strip().lower() for v in order if str(v).strip()]
+    if not cleaned:
+        raise ValueError("MCP search provider order cannot be empty.")
+    supported = {"tavily", "firecrawl", "serpapi", "searxng"}
+    unknown = [v for v in cleaned if v not in supported]
+    if unknown:
+        raise ValueError(f"Unsupported MCP search provider(s): {', '.join(sorted(set(unknown)))}.")
+    if len(set(cleaned)) != len(cleaned):
+        raise ValueError("MCP search provider order cannot contain duplicates.")
+    expected_prefix = ["tavily", "firecrawl", "serpapi"]
+    if cleaned[:3] != expected_prefix:
+        raise ValueError("MCP provider order must start with tavily -> firecrawl -> serpapi.")
+    if "searxng" in cleaned and cleaned[-1] != "searxng":
+        raise ValueError("When configured, searxng must be the last MCP search provider.")
+    return cleaned
+
+
+_MCP_SEARCH_PROVIDER_SET = {"tavily", "firecrawl", "serpapi", "searxng"}
+
+
+def _validate_provider_monthly_search_caps(caps: dict[str, int]) -> dict[str, int]:
+    normalized = {str(k).strip().lower(): int(v) for k, v in (caps or {}).items() if str(k).strip()}
+    unknown = [k for k in normalized if k not in _MCP_SEARCH_PROVIDER_SET]
+    if unknown:
+        raise ValueError(f"Unsupported MCP provider cap key(s): {', '.join(sorted(set(unknown)))}.")
+    for provider, cap in normalized.items():
+        if cap < 0:
+            raise ValueError(f"MCP provider monthly cap for '{provider}' must be >= 0.")
+    return normalized
+
+
+def _status_triggers_failover(status_code: int, configured: list[int | str]) -> bool:
+    if status_code in [c for c in configured if isinstance(c, int)]:
+        return True
+    has_5xx = any(str(c).strip().lower() == "5xx" for c in configured)
+    return has_5xx and 500 <= status_code <= 599
+
+
+def should_mcp_search_failover(
+    provider: str,
+    *,
+    status_code: int | None,
+    network_error: bool,
+    result_count: int,
+    server_cfg: MCPServerConfig,
+    provider_usage_this_month: int | None = None,
+) -> bool:
+    pname = provider.strip().lower()
+    caps = _validate_provider_monthly_search_caps(server_cfg.provider_monthly_search_caps)
+    cap = caps.get(pname)
+    if cap is not None and cap > 0 and provider_usage_this_month is not None and provider_usage_this_month >= cap:
+        return True
+    if network_error:
+        return True
+    if status_code is not None:
+        triggers = server_cfg.failover_status_codes.get(pname, [])
+        if _status_triggers_failover(status_code, triggers):
+            return True
+    return bool(result_count <= 0 and server_cfg.failover_on_empty_results)
+
+
+def clamp_mcp_search_limit(provider: str, requested_limit: int, server_cfg: MCPServerConfig) -> int:
+    clean = max(1, int(requested_limit))
+    if provider.strip().lower() == "firecrawl":
+        return min(clean, int(server_cfg.firecrawl_max_limit))
+    return clean
+
+
+def normalize_mcp_search_results(provider: str, payload: dict[str, Any]) -> list[dict[str, str]]:
+    pname = provider.strip().lower()
+    items: list[dict[str, Any]]
+    if pname == "tavily":
+        items = payload.get("results", []) if isinstance(payload.get("results"), list) else []
+        return [
+            {"title": str(i.get("title", "")).strip(), "url": str(i.get("url", "")).strip(), "content": str(i.get("content", "")).strip()}
+            for i in items
+            if isinstance(i, dict)
+        ]
+    if pname == "firecrawl":
+        data = payload.get("data")
+        web = data.get("web", []) if isinstance(data, dict) else []
+        items = web if isinstance(web, list) else []
+        return [
+            {"title": str(i.get("title", "")).strip(), "url": str(i.get("url", "")).strip(), "content": str(i.get("description", "")).strip()}
+            for i in items
+            if isinstance(i, dict)
+        ]
+    if pname == "serpapi":
+        items = payload.get("organic_results", []) if isinstance(payload.get("organic_results"), list) else []
+        return [
+            {"title": str(i.get("title", "")).strip(), "url": str(i.get("link", "")).strip(), "content": str(i.get("snippet", "")).strip()}
+            for i in items
+            if isinstance(i, dict)
+        ]
+    if pname == "searxng":
+        items = payload.get("results", []) if isinstance(payload.get("results"), list) else []
+        return [
+            {"title": str(i.get("title", "")).strip(), "url": str(i.get("url", "")).strip(), "content": str(i.get("content", "")).strip()}
+            for i in items
+            if isinstance(i, dict)
+        ]
+    return []
+
+
+def effective_mcp_search_provider_order(
+    server_cfg: MCPServerConfig,
+    cfg: AppConfig,
+    *,
+    env_path: Path | None = None,
+) -> list[str]:
+    order = _validate_search_provider_order(server_cfg.search_provider_order)
+    if "searxng" not in order:
+        return order
+    searxng_url, source = resolve_mcp_env_key(server_cfg.searxng_url_env, cfg, env_path=env_path)
+    if source == "encrypted_vault_locked":
+        return [p for p in order if p != "searxng"]
+    if not searxng_url.strip():
+        return [p for p in order if p != "searxng"]
+    return order
+
+
+def _probe_searxng_json(url: str, *, timeout_seconds: float) -> None:
+    root = url.strip().rstrip("/")
+    if not root:
+        raise ValueError("SEARXNG_URL is empty.")
+    probe_url = root if root.endswith("/search") else f"{root}/search"
+    with httpx.Client(timeout=timeout_seconds) as client:
+        resp = client.get(probe_url, params={"format": "json", "q": "health"})
+    if resp.status_code != 200:
+        raise ValueError(f"SearXNG JSON probe returned HTTP {resp.status_code}.")
+    data = resp.json()
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise TypeError("SearXNG JSON probe response missing results[].")
+
+
+def save_mcp_env_key(
+    env_key: str,
+    env_value: str,
+    cfg: AppConfig,
+    passphrase: str | None = None,
+    remember_in_keyring: bool = True,
+    env_path: Path | None = None,
+) -> tuple[str, Path]:
+    """Persist a generic MCP env key in encrypted vault (preferred) or local .env fallback."""
+    from src.vault import upsert_vault_provider_key
+
+    key = _normalize_env_key(env_key)
+    cleaned = env_value.strip()
+    if not cleaned or any(c in cleaned for c in ("\n", "\r")):
+        raise ValueError("Invalid MCP env value.")
+
+    target_env = env_path or DEFAULT_ENV_PATH
+    if _prepare_vault_for_write(
+        cfg,
+        passphrase=passphrase,
+        remember_in_keyring=remember_in_keyring,
+        env_path=target_env,
+    ):
+        saved_path = upsert_vault_provider_key(cfg, _mcp_env_alias(key), cleaned)
+        if _read_single_dotenv_key(target_env, key):
+            _update_dotenv_key(target_env, key, None)
+        return key, saved_path
+
+    _update_dotenv_key(target_env, key, cleaned)
+    return key, target_env
+
+
+def delete_mcp_env_key(
+    env_key: str,
+    cfg: AppConfig,
+    env_path: Path | None = None,
+) -> bool:
+    """Remove a generic MCP env key from encrypted vault alias and/or local .env."""
+    from src.vault import delete_vault_provider_key, load_vault_envelope
+
+    key = _normalize_env_key(env_key)
+    alias = _mcp_env_alias(key)
+    removed = False
+    vault_path = resolve_path(cfg.storage.vault_file)
+    if load_vault_envelope(vault_path) is not None:
+        removed = delete_vault_provider_key(cfg, alias) or removed
+
+    target_env = env_path or DEFAULT_ENV_PATH
+    if _read_single_dotenv_key(target_env, key):
+        _update_dotenv_key(target_env, key, None)
+        removed = True
+    return removed
+
+
+def test_mcp_env_key(
+    env_key: str,
+    cfg: AppConfig,
+    env_path: Path | None = None,
+) -> dict[str, Any]:
+    """Verify one generic MCP env key is resolvable without exposing its value."""
+    key = _normalize_env_key(env_key)
+    value, source = resolve_mcp_env_key(key, cfg, env_path=env_path)
+    if source == "encrypted_vault_locked":
+        return {
+            "key": key,
+            "ok": False,
+            "status": "vault_locked",
+            "source": source,
+            "message": "Encrypted credential vault is locked. Unlock with Master Passphrase first.",
+        }
+    if not value:
+        return {
+            "key": key,
+            "ok": False,
+            "status": "missing_key",
+            "source": source,
+            "message": f"{key} is NOT SET in encrypted vault, shell env, or local .env.",
+        }
+    return {
+        "key": key,
+        "ok": True,
+        "status": "set",
+        "source": source,
+        "message": f"{key} is SET (source={source}).",
+    }
+
+
+def _write_mcp_message(stream: Any, payload: dict[str, Any]) -> None:
+    import json
+
+    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+    if "\n" in body:
+        raise ValueError("MCP stdio payload contains newline; invalid NDJSON frame.")
+    stream.write(body + "\n")
+    stream.flush()
+
+
+def _read_mcp_message(
+    stream: Any,
+    *,
+    deadline: float,
+    max_output_bytes: int,
+    bytes_read: list[int],
+) -> dict[str, Any]:
+    import json
+    import select
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Timed out waiting for MCP stdio response.")
+        ready, _, _ = select.select([stream.fileno()], [], [], remaining)
+        if not ready:
+            continue
+        line = stream.readline()
+        if line == "":
+            raise ConnectionError("MCP stdio stream closed before response.")
+        bytes_read[0] += len(line.encode("utf-8", errors="replace"))
+        if bytes_read[0] > max_output_bytes:
+            raise ValueError(
+                f"MCP stdio output exceeded max_output_bytes={max_output_bytes}."
+            )
+        stripped = line.strip()
+        if not stripped:
+            continue
+        decoded = json.loads(stripped)
+        if not isinstance(decoded, dict):
+            raise TypeError("MCP stdio line is not a JSON object.")
+        return decoded
+
+
+def _read_mcp_response(
+    stream: Any,
+    *,
+    expected_id: int,
+    deadline: float,
+    max_output_bytes: int,
+    bytes_read: list[int],
+) -> dict[str, Any]:
+    """Read MCP messages until the expected JSON-RPC response id is found."""
+    while True:
+        msg = _read_mcp_message(
+            stream,
+            deadline=deadline,
+            max_output_bytes=max_output_bytes,
+            bytes_read=bytes_read,
+        )
+        if msg.get("id") == expected_id:
+            return msg
+
+
+class MCPStdioClient:
+    """Shared MCP stdio transport helper for request/response exchanges."""
+
+    def __init__(
+        self,
+        *,
+        cmd: list[str],
+        cwd: Path | None,
+        env: dict[str, str],
+        deadline: float,
+        max_output_bytes: int,
+        stderr_limit: int = 8192,
+    ) -> None:
+        self._cmd = cmd
+        self._cwd = cwd
+        self._env = env
+        self._deadline = deadline
+        self._max_output_bytes = max_output_bytes
+        self._stderr_limit = stderr_limit
+        self._bytes_read = [0]
+        self._stderr_chunks: list[str] = []
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._stderr_thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._proc = subprocess.Popen(
+            self._cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(self._cwd) if self._cwd is not None else None,
+            env=self._env,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        if self._proc.stdin is None or self._proc.stdout is None:
+            raise RuntimeError("Failed to open MCP stdio pipes.")
+        if self._proc.stderr is not None:
+
+            def _drain_stderr() -> None:
+                total = 0
+                while True:
+                    line = self._proc.stderr.readline()
+                    if line == "":
+                        break
+                    if total < self._stderr_limit:
+                        chunk = line.rstrip("\n")
+                        kept = chunk[: max(0, self._stderr_limit - total)]
+                        self._stderr_chunks.append(kept)
+                        total += len(kept)
+
+            self._stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+            self._stderr_thread.start()
+
+    def request(self, request_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
+            raise RuntimeError("MCP stdio process is not started.")
+        _write_mcp_message(
+            self._proc.stdin,
+            {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
+        )
+        return _read_mcp_response(
+            self._proc.stdout,
+            expected_id=request_id,
+            deadline=self._deadline,
+            max_output_bytes=self._max_output_bytes,
+            bytes_read=self._bytes_read,
+        )
+
+    def notify(self, method: str, params: dict[str, Any]) -> None:
+        if self._proc is None or self._proc.stdin is None:
+            raise RuntimeError("MCP stdio process is not started.")
+        _write_mcp_message(
+            self._proc.stdin,
+            {"jsonrpc": "2.0", "method": method, "params": params},
+        )
+
+    def close(self) -> str:
+        stderr_text = ""
+        if self._proc is not None:
+            try:
+                if self._proc.poll() is None:
+                    self._proc.terminate()
+                    try:
+                        self._proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        self._proc.kill()
+                        self._proc.wait(timeout=0.5)
+                if self._stderr_thread is not None:
+                    self._stderr_thread.join(timeout=0.3)
+                stderr_text = "\n".join(self._stderr_chunks).strip()
+            except OSError:
+                stderr_text = stderr_text or ""
+        return stderr_text
+
+
+def _classify_mcp_failure(message: str) -> str:
+    low = message.lower()
+    if any(token in low for token in ("401", "403", "unauthorized", "forbidden", "api key", "auth")):
+        return "auth_failed"
+    if "timeout" in low or "timed out" in low:
+        return "timeout"
+    if any(token in low for token in ("protocol", "json-rpc", "parse", "ndjson", "output exceeded")):
+        return "protocol_error"
+    return "connection_failed"
+
+
+def _redact_with_env_refs(
+    text: str,
+    *,
+    env_refs: list[str],
+    cfg: AppConfig,
+    env_path: Path | None = None,
+) -> str:
+    redacted = text
+    for ref in env_refs:
+        if not ref.strip():
+            continue
+        value, source = resolve_mcp_env_key(ref, cfg, env_path=env_path)
+        if source != "encrypted_vault_locked" and value:
+            redacted = redacted.replace(value, "[REDACTED_MCP_ENV]")
+    return redacted
+
+
+def test_mcp_server(
+    server_name: str,
+    cfg: AppConfig,
+    *,
+    env_path: Path | None = None,
+) -> dict[str, Any]:
+    """Validate MCP stdio server reachability and discover tools via initialize + tools/list handshake."""
+    slug = _normalize_slug(server_name)
+    if slug not in cfg.mcp_servers:
+        raise ValueError(f"Unknown MCP server '{server_name}'.")
+    server_cfg = cfg.mcp_servers[slug]
+    if server_cfg.transport != "stdio":
+        raise ValueError("Only stdio MCP transport is supported in this release.")
+    if not server_cfg.command.strip():
+        raise ValueError(f"MCP server '{slug}' has no command configured.")
+
+    cmd = [server_cfg.command.strip(), *[a for a in server_cfg.args if a.strip()]]
+    cwd = resolve_path(server_cfg.cwd).resolve() if server_cfg.cwd.strip() else None
+    env = _build_mcp_env(cfg=cfg, env_refs=server_cfg.env_refs, env_path=env_path)
+    timeout = float(server_cfg.timeout_seconds)
+    max_output_bytes = int(server_cfg.max_output_bytes)
+    effective_search_order = effective_mcp_search_provider_order(server_cfg, cfg, env_path=env_path)
+    searxng_configured = "searxng" in effective_search_order
+    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    stderr_text = ""
+    stdio: MCPStdioClient | None = None
+    status = "connection_failed"
+    message = "MCP server test failed."
+    tools: list[str] = []
+    ok = False
+
+    try:
+        stdio = MCPStdioClient(
+            cmd=cmd,
+            cwd=cwd,
+            env=env,
+            deadline=deadline,
+            max_output_bytes=max_output_bytes,
+        )
+        stdio.start()
+
+        init_id = 1
+        init_resp = stdio.request(
+            init_id,
+            "initialize",
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "agentic-job-ops", "version": "0.1.0"},
+            },
+        )
+        if "error" in init_resp:
+            raise RuntimeError(f"MCP initialize failed: {init_resp['error']}")
+        if "result" not in init_resp:
+            raise ValueError("MCP initialize response missing result.")
+
+        stdio.notify("notifications/initialized", {})
+
+        list_id = 2
+        list_resp = stdio.request(list_id, "tools/list", {})
+        if "error" in list_resp:
+            raise RuntimeError(f"MCP tools/list failed: {list_resp['error']}")
+        result = list_resp.get("result")
+        if not isinstance(result, dict):
+            raise TypeError("MCP tools/list result missing or invalid.")
+        raw_tools = result.get("tools", [])
+        if not isinstance(raw_tools, list):
+            raise TypeError("MCP tools/list tools field must be a list.")
+        tools = sorted(
+            {
+                str(t.get("name", "")).strip()
+                for t in raw_tools
+                if isinstance(t, dict) and str(t.get("name", "")).strip()
+            }
+        )
+
+        ok = True
+        status = "ok"
+        message = f"MCP handshake succeeded; discovered {len(tools)} tool(s)."
+        if searxng_configured and server_cfg.require_searxng_json:
+            searxng_url, searxng_source = resolve_mcp_env_key(
+                server_cfg.searxng_url_env,
+                cfg,
+                env_path=env_path,
+            )
+            if searxng_source == "encrypted_vault_locked":
+                raise RuntimeError("SEARXNG_URL is in locked encrypted vault; unlock vault before enabling tier 4.")
+            _probe_searxng_json(searxng_url, timeout_seconds=min(3.0, timeout))
+            message = f"{message} SearXNG JSON endpoint probe succeeded."
+    except TimeoutError as exc:
+        ok = False
+        status = "timeout"
+        message = str(exc)
+    except httpx.TimeoutException as exc:
+        ok = False
+        status = "timeout"
+        message = str(exc) or "Timed out while probing SearXNG JSON endpoint."
+    except httpx.HTTPError as exc:
+        ok = False
+        status = "connection_failed"
+        message = str(exc) or "HTTP error while probing SearXNG JSON endpoint."
+    except (ValueError, RuntimeError, TypeError) as exc:
+        ok = False
+        status = "protocol_error"
+        message = str(exc)
+    except (FileNotFoundError, PermissionError, OSError, ConnectionError) as exc:
+        ok = False
+        status = "connection_failed"
+        message = str(exc)
+    finally:
+        if stdio is not None:
+            stderr_text = stdio.close()
+
+    if not ok and stderr_text:
+        stderr_text = _redact_with_env_refs(
+            stderr_text,
+            env_refs=server_cfg.env_refs,
+            cfg=cfg,
+            env_path=env_path,
+        )
+        status = _classify_mcp_failure(f"{message} {stderr_text}")
+        if len(stderr_text) > 400:
+            stderr_text = stderr_text[:397] + "..."
+        message = f"{message} | stderr: {stderr_text}"
+
+    latency_ms = int((time.monotonic() - started) * 1000)
+    return {
+        "server": slug,
+        "ok": ok,
+        "status": status,
+        "latency_ms": latency_ms,
+        "search_provider_order": effective_search_order,
+        "search_policy": {
+            "failover_status_codes": server_cfg.failover_status_codes,
+            "failover_on_empty_results": server_cfg.failover_on_empty_results,
+            "firecrawl_max_limit": server_cfg.firecrawl_max_limit,
+            "provider_monthly_search_caps": _validate_provider_monthly_search_caps(
+                server_cfg.provider_monthly_search_caps
+            ),
+            "searxng_optional": True,
+            "searxng_json_required_when_set": server_cfg.require_searxng_json,
+        },
+        "tools": tools,
+        "tool_count": len(tools),
+        "tested_at": datetime.now(UTC).isoformat(),
+        "message": message,
+    }
+
+
+def call_mcp_tool(
+    *,
+    server_name: str,
+    cfg: AppConfig,
+    tool_name: str,
+    arguments: dict[str, Any],
+    role: str = "job-discovery-triage",
+    phase: str = "discover",
+    correlation_id: str | None = None,
+    env_path: Path | None = None,
+) -> dict[str, Any]:
+    """Invoke an MCP tool over stdio with policy enforcement and structured status."""
+    from src.telemetry_logger import get_subtask_logger
+
+    slug = _normalize_slug(server_name)
+    if slug not in cfg.mcp_servers:
+        raise ValueError(f"Unknown MCP server '{server_name}'.")
+    server_cfg = cfg.mcp_servers[slug]
+    if server_cfg.transport != "stdio":
+        raise ValueError("Only stdio MCP transport is supported in this release.")
+    if not server_cfg.command.strip():
+        raise ValueError(f"MCP server '{slug}' has no command configured.")
+
+    logger = get_subtask_logger(cfg.storage.log_file)
+    corr = correlation_id or ""
+    policy_event: dict[str, Any] | None = None
+
+    def _on_block(payload: dict[str, Any]) -> None:
+        nonlocal policy_event
+        policy_event = payload
+
+    try:
+        enforce_mcp_invocation_policy(
+            server_cfg,
+            role=role,
+            phase=phase,
+            tool_name=tool_name,
+            correlation_id=corr,
+            on_block=_on_block,
+        )
+    except MCPPolicyError:
+        if policy_event is not None:
+            logger.log(
+                "mcp_policy_block",
+                step=phase,
+                status="error",
+                details={
+                    "server": slug,
+                    "correlation_id": corr or None,
+                    "reason_code": policy_event.get("reason_code"),
+                    "role": policy_event.get("role"),
+                    "phase": policy_event.get("phase"),
+                    "tool_name": policy_event.get("tool_name"),
+                },
+            )
+        raise
+
+    cmd = [server_cfg.command.strip(), *[a for a in server_cfg.args if a.strip()]]
+    cwd = resolve_path(server_cfg.cwd).resolve() if server_cfg.cwd.strip() else None
+    env = _build_mcp_env(cfg=cfg, env_refs=server_cfg.env_refs, env_path=env_path)
+    timeout = float(server_cfg.timeout_seconds)
+    max_output_bytes = int(server_cfg.max_output_bytes)
+    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    stdio: MCPStdioClient | None = None
+    stderr_text = ""
+    status = "connection_failed"
+    ok = False
+    message = "MCP tools/call failed."
+    tool_result: dict[str, Any] | None = None
+
+    try:
+        stdio = MCPStdioClient(
+            cmd=cmd,
+            cwd=cwd,
+            env=env,
+            deadline=deadline,
+            max_output_bytes=max_output_bytes,
+        )
+        stdio.start()
+        init_resp = stdio.request(
+            1,
+            "initialize",
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "agentic-job-ops", "version": "0.1.0"},
+            },
+        )
+        if "error" in init_resp:
+            raise RuntimeError(f"MCP initialize failed: {init_resp['error']}")
+        stdio.notify("notifications/initialized", {})
+
+        list_resp = stdio.request(2, "tools/list", {})
+        if "error" in list_resp:
+            raise RuntimeError(f"MCP tools/list failed: {list_resp['error']}")
+        listed = list_resp.get("result", {}).get("tools", [])
+        tool_names = {
+            str(t.get("name", "")).strip()
+            for t in listed
+            if isinstance(t, dict) and str(t.get("name", "")).strip()
+        }
+        if tool_name not in tool_names:
+            raise ValueError(f"MCP tool '{tool_name}' not exposed by server '{slug}'.")
+
+        call_resp = stdio.request(3, "tools/call", {"name": tool_name, "arguments": arguments})
+        if "error" in call_resp:
+            raise RuntimeError(f"MCP tools/call failed: {call_resp['error']}")
+        result_obj = call_resp.get("result")
+        if not isinstance(result_obj, dict):
+            raise TypeError("MCP tools/call result missing or invalid.")
+        tool_result = result_obj
+        ok = True
+        status = "ok"
+        message = "MCP tools/call succeeded."
+    except TimeoutError as exc:
+        ok = False
+        status = "timeout"
+        message = str(exc)
+    except httpx.TimeoutException as exc:
+        ok = False
+        status = "timeout"
+        message = str(exc) or "Timed out while calling MCP tool."
+    except httpx.HTTPError as exc:
+        ok = False
+        status = "connection_failed"
+        message = str(exc) or "HTTP error while calling MCP tool."
+    except (ValueError, RuntimeError, TypeError) as exc:
+        ok = False
+        status = "protocol_error"
+        message = str(exc)
+    except (FileNotFoundError, PermissionError, OSError, ConnectionError) as exc:
+        ok = False
+        status = "connection_failed"
+        message = str(exc)
+    finally:
+        if stdio is not None:
+            stderr_text = stdio.close()
+
+    if not ok and stderr_text:
+        stderr_text = _redact_with_env_refs(
+            stderr_text,
+            env_refs=server_cfg.env_refs,
+            cfg=cfg,
+            env_path=env_path,
+        )
+        status = _classify_mcp_failure(f"{message} {stderr_text}")
+        if len(stderr_text) > 400:
+            stderr_text = stderr_text[:397] + "..."
+        message = f"{message} | stderr: {stderr_text}"
+
+    latency_ms = int((time.monotonic() - started) * 1000)
+    logger.log(
+        "mcp_call",
+        step=phase,
+        status="ok" if ok else "error",
+        details={
+            "server": slug,
+            "tool_name": tool_name,
+            "status": status,
+            "latency_ms": latency_ms,
+            "correlation_id": corr or None,
+        },
+    )
+    return {
+        "ok": ok,
+        "status": status,
+        "message": message,
+        "latency_ms": latency_ms,
+        "server": slug,
+        "tool_name": tool_name,
+        "correlation_id": corr or None,
+        "result": tool_result,
+    }
 
 
 def _update_dotenv_key(target_env: Path, key: str, value: str | None) -> None:

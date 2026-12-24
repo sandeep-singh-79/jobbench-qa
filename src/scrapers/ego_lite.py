@@ -58,15 +58,25 @@ class EgoLiteScraper:
             found = shutil.which(candidate)
             if found:
                 return found
-            local_bin = Path.home() / ".local" / "bin" / candidate
-            if local_bin.exists():
-                return str(local_bin)
-        for apps_dir in (Path("/Applications"), Path.home() / "Applications"):
+            try:
+                local_bin = Path.home() / ".local" / "bin" / candidate
+                if local_bin.exists():
+                    return str(local_bin)
+            except OSError:
+                continue
+        try:
+            app_dirs = (Path("/Applications"), Path.home() / "Applications")
+        except OSError:
+            app_dirs = (Path("/Applications"),)
+        for apps_dir in app_dirs:
             app_contents = apps_dir / "ego lite.app" / "Contents"
-            if app_contents.is_dir():
-                for match in app_contents.rglob("ego-browser"):
-                    if match.is_file():
-                        return str(match)
+            try:
+                if app_contents.is_dir():
+                    for match in app_contents.rglob("ego-browser"):
+                        if match.is_file():
+                            return str(match)
+            except OSError:
+                continue
         return None
 
     @staticmethod

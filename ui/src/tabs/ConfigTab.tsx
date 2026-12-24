@@ -30,6 +30,12 @@ interface Props {
   onTestProviderKey: (provider: string) => Promise<any>;
   onUpsertPortal: (payload: Record<string, unknown>) => Promise<void>;
   onDeletePortal: (portal: string) => Promise<void>;
+  onUpsertMcpServer: (payload: Record<string, unknown>) => Promise<boolean>;
+  onDeleteMcpServer: (serverId: string) => Promise<void>;
+  onTestMcpServer: (serverId: string) => Promise<any>;
+  onSaveMcpEnvKey: (key: string, value: string, passphrase?: string, rememberInKeyring?: boolean) => Promise<void>;
+  onDeleteMcpEnvKey: (key: string) => Promise<void>;
+  onTestMcpEnvKey: (key: string) => Promise<any>;
   onSetGoogleBackend: (backend: "auto" | "cli" | "api") => Promise<void>;
   onStartGoogleOAuth: (payload: { raw_json?: string; client_id?: string; client_secret?: string }) => Promise<any>;
   onDisconnectGoogleOAuth: () => Promise<void>;
@@ -52,6 +58,12 @@ export const ConfigTab: React.FC<Props> = ({
   onTestProviderKey,
   onUpsertPortal,
   onDeletePortal,
+  onUpsertMcpServer,
+  onDeleteMcpServer,
+  onTestMcpServer,
+  onSaveMcpEnvKey,
+  onDeleteMcpEnvKey,
+  onTestMcpEnvKey,
   onSetGoogleBackend,
   onStartGoogleOAuth,
   onDisconnectGoogleOAuth,
@@ -92,6 +104,30 @@ export const ConfigTab: React.FC<Props> = ({
   >("public");
   const [portalUrls, setPortalUrls] = useState("");
   const [portalRpm, setPortalRpm] = useState(12);
+
+  // MCP server builder state
+  const [mcpId, setMcpId] = useState("");
+  const [mcpEditingOriginalId, setMcpEditingOriginalId] = useState<string | null>(null);
+  const [mcpCommand, setMcpCommand] = useState("");
+  const [mcpArgs, setMcpArgs] = useState("");
+  const [mcpCwd, setMcpCwd] = useState("");
+  const [mcpEnvRefs, setMcpEnvRefs] = useState("");
+  const [mcpAllowedRoles, setMcpAllowedRoles] = useState("job-discovery-triage");
+  const [mcpAllowedPhases, setMcpAllowedPhases] = useState("discover");
+  const [mcpAllowedTools, setMcpAllowedTools] = useState("plan_search,find_jobs,verify_jobs");
+  const [mcpTimeoutSeconds, setMcpTimeoutSeconds] = useState(10);
+  const [mcpMaxOutputBytes, setMcpMaxOutputBytes] = useState(200000);
+  const [mcpSearchOrder, setMcpSearchOrder] = useState("tavily,firecrawl,serpapi,searxng");
+  const [mcpFailoverOnEmpty, setMcpFailoverOnEmpty] = useState(false);
+  const [mcpFirecrawlMaxLimit, setMcpFirecrawlMaxLimit] = useState(10);
+  const [mcpRequireSearxngJson, setMcpRequireSearxngJson] = useState(true);
+  const [mcpEnabled, setMcpEnabled] = useState(true);
+  const [testingMcp, setTestingMcp] = useState<string | null>(null);
+  const [mcpTestResults, setMcpTestResults] = useState<Record<string, any>>({});
+  const [mcpEnvKey, setMcpEnvKey] = useState("");
+  const [mcpEnvValue, setMcpEnvValue] = useState("");
+  const [testingMcpEnv, setTestingMcpEnv] = useState<string | null>(null);
+  const [mcpEnvTestResults, setMcpEnvTestResults] = useState<Record<string, any>>({});
 
   // Google Drive & Sheets standalone OAuth state (tokens stored encrypted in vault)
   const [googleJsonText, setGoogleJsonText] = useState("");
@@ -188,6 +224,80 @@ export const ConfigTab: React.FC<Props> = ({
     setPortalUrls("");
   };
 
+  const handleMcpSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!mcpId.trim() || !mcpCommand.trim()) return;
+    const args = mcpArgs
+      .split(/\r?\n|,/)
+      .map((v) => v.trim())
+      .filter(Boolean);
+    const envRefs = mcpEnvRefs
+      .split(/\r?\n|,/)
+      .map((v) => v.trim())
+      .filter(Boolean);
+    const allowedRoles = mcpAllowedRoles
+      .split(/\r?\n|,/)
+      .map((v) => v.trim().toLowerCase())
+      .filter(Boolean);
+    const allowedPhases = mcpAllowedPhases
+      .split(/\r?\n|,/)
+      .map((v) => v.trim().toLowerCase())
+      .filter(Boolean);
+    const allowedTools = mcpAllowedTools
+      .split(/\r?\n|,/)
+      .map((v) => v.trim())
+      .filter(Boolean);
+    const searchProviderOrder = mcpSearchOrder
+      .split(/\r?\n|,/)
+      .map((v) => v.trim().toLowerCase())
+      .filter(Boolean);
+    const saved = await onUpsertMcpServer({
+      id: mcpId.trim(),
+      transport: "stdio",
+      command: mcpCommand.trim(),
+      args,
+      cwd: mcpCwd.trim(),
+      env_refs: envRefs,
+      allowed_roles: allowedRoles,
+      allowed_phases: allowedPhases.length ? allowedPhases : ["discover"],
+      allowed_tools: allowedTools,
+      timeout_seconds: mcpTimeoutSeconds,
+      max_output_bytes: mcpMaxOutputBytes,
+      search_provider_order: searchProviderOrder.length
+        ? searchProviderOrder
+        : ["tavily", "firecrawl", "serpapi", "searxng"],
+      failover_on_empty_results: mcpFailoverOnEmpty,
+      firecrawl_max_limit: mcpFirecrawlMaxLimit,
+      require_searxng_json: mcpRequireSearxngJson,
+      enabled: mcpEnabled,
+      replace_existing: Boolean(mcpEditingOriginalId),
+    });
+    if (!saved) return;
+    setMcpId("");
+    setMcpEditingOriginalId(null);
+    setMcpCommand("");
+    setMcpArgs("");
+    setMcpCwd("");
+    setMcpEnvRefs("");
+    setMcpAllowedRoles("job-discovery-triage");
+    setMcpAllowedPhases("discover");
+    setMcpAllowedTools("plan_search,find_jobs,verify_jobs");
+    setMcpTimeoutSeconds(10);
+    setMcpMaxOutputBytes(200000);
+    setMcpSearchOrder("tavily,firecrawl,serpapi,searxng");
+    setMcpFailoverOnEmpty(false);
+    setMcpFirecrawlMaxLimit(10);
+    setMcpRequireSearxngJson(true);
+    setMcpEnabled(true);
+  };
+
+  const handleMcpEnvSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!mcpEnvKey.trim() || !mcpEnvValue.trim()) return;
+    await onSaveMcpEnvKey(mcpEnvKey.trim(), mcpEnvValue.trim(), undefined, rememberInKeyring);
+    setMcpEnvValue("");
+  };
+
   return (
     <div className="space-y-6">
       {/* Local-Only Portal Credentials Setup + Custom Portals */}
@@ -219,7 +329,7 @@ export const ConfigTab: React.FC<Props> = ({
           />
 
           <form onSubmit={handleCredSubmit} className="space-y-3">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
             <label className="space-y-1">
               <span className="text-slate-400">Portal</span>
               <select
@@ -437,8 +547,14 @@ export const ConfigTab: React.FC<Props> = ({
             <Plus className="h-3.5 w-3.5" /> Add / Update Portal
           </button>
 
-          <div className="max-h-48 space-y-1.5 overflow-auto pt-2">
-            {Object.entries(config.portals || {}).map(([name, p]: [string, any]) => (
+          <div className="pt-2">
+            <div className="mb-2 text-[11px] text-slate-400">
+              Configured portals: {Object.keys(config.portals || {}).length}
+            </div>
+            <div className="space-y-1.5">
+              {Object.entries(config.portals || {})
+                .sort(([a], [b]) => a.localeCompare(b))
+                .map(([name, p]: [string, any]) => (
               <div key={name} className="flex items-center justify-between rounded-lg bg-slate-950/70 px-3 py-2">
                 <div className="truncate pr-2">
                   <span className="font-semibold text-white">{name}</span>
@@ -459,9 +575,447 @@ export const ConfigTab: React.FC<Props> = ({
                   </button>
                 )}
               </div>
-            ))}
+              ))}
+            </div>
           </div>
         </form>
+      </div>
+
+      {/* MCP Server Registry (stdio-only, Discovery pilot) */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 text-xs space-y-4">
+        <div>
+          <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
+            <Cpu className="h-4 w-4 text-violet-400" /> MCP Discovery Servers (stdio)
+          </h3>
+          <p className="mt-1 text-slate-400">
+            Register and test external MCP discovery servers for Phase A. This release supports stdio transport only.
+          </p>
+          <p className="mt-1 text-[11px] text-amber-300">
+            Policy is deny-by-default. Enabled servers must define explicit allowed roles, phases, and tools.
+          </p>
+        </div>
+
+        <form onSubmit={handleMcpSubmit} className="space-y-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <label className="space-y-1">
+              <span className="text-slate-400">Server ID / Slug</span>
+              <input
+                type="text"
+                value={mcpId}
+                onChange={(e) => setMcpId(e.target.value)}
+                placeholder="briansjobsearch"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              />
+            </label>
+            <label className="space-y-1 sm:col-span-2">
+              <span className="text-slate-400">Command</span>
+              <input
+                type="text"
+                value={mcpCommand}
+                onChange={(e) => setMcpCommand(e.target.value)}
+                placeholder="npx"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              />
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <label className="space-y-1">
+              <span className="text-slate-400">Args (comma/newline)</span>
+              <input
+                type="text"
+                value={mcpArgs}
+                onChange={(e) => setMcpArgs(e.target.value)}
+                placeholder="-y,briansjobsearch-mcp"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">CWD (optional)</span>
+              <input
+                type="text"
+                value={mcpCwd}
+                onChange={(e) => setMcpCwd(e.target.value)}
+                placeholder="/abs/path (optional)"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Timeout (seconds)</span>
+              <input
+                type="number"
+                min={1}
+                max={120}
+                step={1}
+                value={mcpTimeoutSeconds}
+                onChange={(e) => setMcpTimeoutSeconds(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Max Output (bytes)</span>
+              <input
+                type="number"
+                min={4096}
+                max={5000000}
+                step={1024}
+                value={mcpMaxOutputBytes}
+                onChange={(e) => setMcpMaxOutputBytes(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Firecrawl Max Limit</span>
+              <input
+                type="number"
+                min={1}
+                max={10}
+                step={1}
+                value={mcpFirecrawlMaxLimit}
+                onChange={(e) => setMcpFirecrawlMaxLimit(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              />
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="space-y-1">
+              <span className="text-slate-400">Env Refs (comma/newline)</span>
+              <input
+                type="text"
+                value={mcpEnvRefs}
+                onChange={(e) => setMcpEnvRefs(e.target.value)}
+                placeholder="TAVILY_API_KEY,FIRECRAWL_API_KEY,SERPAPI_API_KEY,SEARXNG_URL"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Search Provider Order (comma/newline)</span>
+              <input
+                type="text"
+                value={mcpSearchOrder}
+                onChange={(e) => setMcpSearchOrder(e.target.value)}
+                placeholder="tavily,firecrawl,serpapi,searxng"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Allowed Roles (comma/newline)</span>
+              <input
+                type="text"
+                value={mcpAllowedRoles}
+                onChange={(e) => setMcpAllowedRoles(e.target.value)}
+                placeholder="job-discovery-triage"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Allowed Phases (comma/newline)</span>
+              <input
+                type="text"
+                value={mcpAllowedPhases}
+                onChange={(e) => setMcpAllowedPhases(e.target.value)}
+                placeholder="discover"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Allowed Tools (comma/newline)</span>
+              <input
+                type="text"
+                value={mcpAllowedTools}
+                onChange={(e) => setMcpAllowedTools(e.target.value)}
+                placeholder="plan_search,find_jobs,verify_jobs"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              />
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="inline-flex items-center gap-2 text-slate-300">
+              <input
+                type="checkbox"
+                checked={mcpEnabled}
+                onChange={(e) => setMcpEnabled(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-violet-500"
+              />
+              Enabled
+            </label>
+            <label className="inline-flex items-center gap-2 text-slate-300">
+              <input
+                type="checkbox"
+                checked={mcpFailoverOnEmpty}
+                onChange={(e) => setMcpFailoverOnEmpty(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-violet-500"
+              />
+              Fail over on empty results
+            </label>
+            <label className="inline-flex items-center gap-2 text-slate-300">
+              <input
+                type="checkbox"
+                checked={mcpRequireSearxngJson}
+                onChange={(e) => setMcpRequireSearxngJson(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-violet-500"
+              />
+              Require SearXNG JSON probe when tier 4 enabled
+            </label>
+          </div>
+
+          <button
+            type="submit"
+            disabled={
+              busy ||
+              !mcpId.trim() ||
+              !mcpCommand.trim() ||
+              (mcpEnabled && (!mcpAllowedRoles.trim() || !mcpAllowedPhases.trim() || !mcpAllowedTools.trim()))
+            }
+            className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-4 py-2 font-semibold text-white hover:bg-violet-500 disabled:opacity-50"
+          >
+            <Plus className="h-3.5 w-3.5" /> {mcpEditingOriginalId ? "Save MCP Server Changes" : "Add MCP Server"}
+          </button>
+          {mcpEditingOriginalId && (
+            <button
+              type="button"
+              onClick={() => {
+                setMcpEditingOriginalId(null);
+                setMcpId("");
+                setMcpCommand("");
+                setMcpArgs("");
+                setMcpCwd("");
+                setMcpEnvRefs("");
+                setMcpAllowedRoles("job-discovery-triage");
+                setMcpAllowedPhases("discover");
+                setMcpAllowedTools("plan_search,find_jobs,verify_jobs");
+                setMcpTimeoutSeconds(10);
+                setMcpMaxOutputBytes(200000);
+                setMcpSearchOrder("tavily,firecrawl,serpapi,searxng");
+                setMcpFailoverOnEmpty(false);
+                setMcpFirecrawlMaxLimit(10);
+                setMcpRequireSearxngJson(true);
+                setMcpEnabled(true);
+              }}
+              className="ml-2 inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-4 py-2 font-semibold text-slate-200 hover:bg-slate-800"
+            >
+              Cancel Edit
+            </button>
+          )}
+        </form>
+
+        <form onSubmit={handleMcpEnvSubmit} className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <label className="space-y-1">
+              <span className="text-slate-400">MCP Env Key</span>
+              <input
+                type="text"
+                value={mcpEnvKey}
+                onChange={(e) => setMcpEnvKey(e.target.value.toUpperCase())}
+                placeholder="TAVILY_API_KEY"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              />
+            </label>
+            <label className="space-y-1 sm:col-span-2">
+              <span className="text-slate-400">Env Value</span>
+              <input
+                type="password"
+                value={mcpEnvValue}
+                onChange={(e) => setMcpEnvValue(e.target.value)}
+                placeholder="Enter key value"
+                autoComplete="new-password"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              />
+            </label>
+          </div>
+          <button
+            type="submit"
+            disabled={busy || vaultStatus.locked || !mcpEnvKey.trim() || !mcpEnvValue.trim()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-violet-700 px-3 py-1.5 font-semibold text-white hover:bg-violet-600 disabled:opacity-50"
+          >
+            <Save className="h-3.5 w-3.5" /> Save MCP Env Key
+          </button>
+        </form>
+
+        <div className="max-h-56 space-y-1.5 overflow-auto pt-2">
+          {Object.entries(config.mcp_servers || {}).map(([serverId, s]: [string, any]) => {
+            const testRes = mcpTestResults[serverId] || (config.mcp_test_cache || {})[serverId];
+            const isTesting = testingMcp === serverId;
+            return (
+              <div key={serverId} className="rounded-lg bg-slate-950/70 px-3 py-2 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="truncate pr-2">
+                    <span className="font-semibold text-white">{serverId}</span>
+                    <span className="ml-2 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-violet-300">
+                      {s.transport}
+                    </span>
+                    <span className="ml-2 text-slate-400 truncate">{s.command}</span>
+                    <span className="ml-2 text-[10px] text-slate-500">phases: {(s.allowed_phases || []).join(",") || "discover"}</span>
+                    <span className="ml-2 text-[10px] text-slate-500">roles: {(s.allowed_roles || []).join(",") || "none"}</span>
+                    <span className="ml-2 text-[10px] text-slate-500">tools: {(s.allowed_tools || []).length || 0}</span>
+                    <span className="ml-2 text-[10px] text-slate-500">
+                      providers: {(s.search_provider_order || ["tavily", "firecrawl", "serpapi", "searxng"]).join("→")}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span
+                      className={`rounded px-2 py-0.5 font-semibold ${
+                        s.enabled ? "bg-emerald-950 text-emerald-300" : "bg-slate-800 text-slate-300"
+                      }`}
+                    >
+                      {s.enabled ? "ENABLED" : "DISABLED"}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={busy || isTesting}
+                      onClick={() => {
+                        setMcpEditingOriginalId(serverId);
+                        setMcpId(serverId);
+                        setMcpCommand(String(s.command || ""));
+                        setMcpArgs((s.args || []).join(","));
+                        setMcpCwd(String(s.cwd || ""));
+                        setMcpEnvRefs((s.env_refs || []).join(","));
+                        setMcpAllowedRoles((s.allowed_roles || []).join(","));
+                        setMcpAllowedPhases((s.allowed_phases || ["discover"]).join(","));
+                        setMcpAllowedTools((s.allowed_tools || []).join(","));
+                        setMcpTimeoutSeconds(Number(s.timeout_seconds || 10));
+                        setMcpMaxOutputBytes(Number(s.max_output_bytes || 200000));
+                        setMcpSearchOrder((s.search_provider_order || ["tavily", "firecrawl", "serpapi", "searxng"]).join(","));
+                        setMcpFailoverOnEmpty(Boolean(s.failover_on_empty_results));
+                        setMcpFirecrawlMaxLimit(Number(s.firecrawl_max_limit || 10));
+                        setMcpRequireSearxngJson(Boolean(s.require_searxng_json ?? true));
+                        setMcpEnabled(Boolean(s.enabled ?? true));
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-slate-700/70 bg-slate-900/70 px-2 py-0.5 text-[11px] text-slate-200 hover:bg-slate-800/70 disabled:opacity-50"
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || isTesting}
+                      onClick={async () => {
+                        await onUpsertMcpServer({
+                          id: serverId,
+                          transport: "stdio",
+                          command: s.command || "",
+                          args: s.args || [],
+                          cwd: s.cwd || "",
+                          env_refs: s.env_refs || [],
+                          allowed_roles: s.allowed_roles || [],
+                          allowed_phases: s.allowed_phases || ["discover"],
+                          allowed_tools: s.allowed_tools || [],
+                          timeout_seconds: Number(s.timeout_seconds || 10),
+                          max_output_bytes: Number(s.max_output_bytes || 200000),
+                          search_provider_order: s.search_provider_order || ["tavily", "firecrawl", "serpapi", "searxng"],
+                          failover_on_empty_results: Boolean(s.failover_on_empty_results),
+                          firecrawl_max_limit: Number(s.firecrawl_max_limit || 10),
+                          require_searxng_json: Boolean(s.require_searxng_json ?? true),
+                          enabled: !Boolean(s.enabled),
+                          replace_existing: true,
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-slate-700/70 bg-slate-900/70 px-2 py-0.5 text-[11px] text-slate-200 hover:bg-slate-800/70 disabled:opacity-50"
+                    >
+                      {s.enabled ? "Disable" : "Enable"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || isTesting}
+                      onClick={async () => {
+                        setTestingMcp(serverId);
+                        try {
+                          const res = await onTestMcpServer(serverId);
+                          if (res) setMcpTestResults((prev) => ({ ...prev, [serverId]: res }));
+                        } finally {
+                          setTestingMcp(null);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-violet-700/70 bg-violet-950/70 px-2 py-0.5 text-[11px] text-violet-200 hover:bg-violet-900/70 disabled:opacity-50"
+                    >
+                      {isTesting ? <Loader2 className="h-3 w-3 animate-spin" /> : "Test"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (window.confirm(`Delete MCP server '${serverId}'?`)) onDeleteMcpServer(serverId);
+                      }}
+                      disabled={busy || isTesting}
+                      title={`Remove ${serverId}`}
+                      className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-rose-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+                {testRes && (
+                  <div
+                    className={`rounded px-2 py-1 text-[11px] ${
+                      testRes.ok ? "bg-emerald-950/60 text-emerald-300" : "bg-amber-950/60 text-amber-300"
+                    }`}
+                  >
+                    <span className="font-mono font-semibold">[{testRes.status}]</span>{" "}
+                    {testRes.message} {typeof testRes.tool_count === "number" ? `(${testRes.tool_count} tools)` : ""}
+                    {Array.isArray(testRes.search_provider_order) && testRes.search_provider_order.length
+                      ? ` | active providers: ${testRes.search_provider_order.join("→")}`
+                      : ""}
+                    {testRes.tested_at ? ` @ ${String(testRes.tested_at)}` : ""}
+                  </div>
+                )}
+                {Array.isArray(testRes?.tools) && testRes.tools.length > 0 && (
+                  <div className="text-[11px] text-slate-300">
+                    tools: {testRes.tools.join(", ")}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="space-y-1.5 border-t border-slate-800 pt-3">
+          <div className="text-slate-300 font-semibold">MCP Env Key Status</div>
+          {Object.entries(config.mcp_env_health || {}).map(([k, st]: [string, any]) => {
+            const testRes = mcpEnvTestResults[k];
+            const isTesting = testingMcpEnv === k;
+            return (
+              <div key={k} className="rounded-lg bg-slate-950/70 px-3 py-2 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-white font-mono">{k} <span className="text-slate-400">[{st.key_source}]</span></div>
+                  <div className="flex items-center gap-2">
+                    <span className={`rounded px-2 py-0.5 font-semibold ${st.key_status === "SET" ? "bg-emerald-950 text-emerald-300" : st.key_status === "LOCKED" ? "bg-rose-950 text-rose-300" : "bg-amber-950 text-amber-300"}`}>
+                      {st.key_status}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={busy || isTesting}
+                      onClick={async () => {
+                        setTestingMcpEnv(k);
+                        try {
+                          const res = await onTestMcpEnvKey(k);
+                          if (res) setMcpEnvTestResults((prev) => ({ ...prev, [k]: res }));
+                        } finally {
+                          setTestingMcpEnv(null);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-violet-700/70 bg-violet-950/70 px-2 py-0.5 text-[11px] text-violet-200 hover:bg-violet-900/70 disabled:opacity-50"
+                    >
+                      {isTesting ? <Loader2 className="h-3 w-3 animate-spin" /> : "Test"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || isTesting || vaultStatus.locked}
+                      onClick={() => onDeleteMcpEnvKey(k)}
+                      className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-rose-400 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+                {testRes && (
+                  <div className={`rounded px-2 py-1 text-[11px] ${testRes.ok ? "bg-emerald-950/60 text-emerald-300" : "bg-amber-950/60 text-amber-300"}`}>
+                    <span className="font-mono font-semibold">[{testRes.status}]</span> {testRes.message}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
       </div>
 
       {/* Google Drive & Sheets Connection (CLI / Standalone OAuth API) */}

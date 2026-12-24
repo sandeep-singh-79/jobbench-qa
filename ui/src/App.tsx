@@ -442,6 +442,19 @@ export default function App() {
                 async () => {
                   const res = await api.discover(payload);
                   setSelectedJobId(res.job_id);
+                  const source = String(res.discovery_source || "native");
+                  const mcp = res.mcp_run || {};
+                  if (source.startsWith("mcp:")) {
+                    return `Phase A Discovery completed via ${source} [${String(mcp.status || "ok")}] in ${
+                      Number(mcp.latency_ms || 0) || 0
+                    }ms.`;
+                  }
+                  if (mcp.used) {
+                    return `Phase A Discovery completed via native fallback (${String(mcp.status || "unknown")}): ${String(
+                      mcp.message || "MCP path did not succeed"
+                    )}.`;
+                  }
+                  return `Phase A Discovery completed (source: ${source}).`;
                 },
                 "Phase A Discovery completed.",
                 "discover",
@@ -729,6 +742,60 @@ export default function App() {
                 await api.deletePortal(portal);
               }, `Removed portal '${portal}' from config.yaml.`)
             }
+            onUpsertMcpServer={async (payload) => {
+              setBusy(true);
+              setToast("");
+              try {
+                const res = await api.upsertMcpServer(payload);
+                await loadAll();
+                if (selectedJobId !== null) {
+                  api.getJobDetail(selectedJobId).then(setJobDetail).catch(() => {});
+                }
+                const mode = res?.mode === "updated" ? "Updated" : "Created";
+                setToast(`${mode} MCP server '${String(payload.id)}' in config.yaml.`);
+                return true;
+              } catch (err: any) {
+                setToast(`Error: ${err.message || err}`);
+                return false;
+              } finally {
+                setBusy(false);
+              }
+            }}
+            onDeleteMcpServer={(serverId) =>
+              runAction(async () => {
+                await api.deleteMcpServer(serverId);
+              }, `Removed MCP server '${serverId}' from config.yaml.`)
+            }
+            onTestMcpServer={async (serverId) => {
+              let result: any = null;
+              await runAction(async () => {
+                result = await api.testMcpServer(serverId);
+                return `${serverId} MCP test [${result.status}]: ${result.message}`;
+              }, `Tested MCP server ${serverId}.`);
+              return result;
+            }}
+            onSaveMcpEnvKey={(key, value, passphrase, rememberInKeyring) =>
+              runAction(async () => {
+                const res = await api.saveMcpEnvKey(key, value, passphrase, rememberInKeyring);
+                const target = res?.stored_in || "credentials.local.enc";
+                return target === ".env"
+                  ? `Saved MCP env key ${key} in local .env (chmod 600).`
+                  : `Saved MCP env key ${key} in encrypted vault (${target}).`;
+              }, `Saved MCP env key ${key}.`)
+            }
+            onDeleteMcpEnvKey={(key) =>
+              runAction(async () => {
+                await api.deleteMcpEnvKey(key);
+              }, `Deleted MCP env key ${key}.`)
+            }
+            onTestMcpEnvKey={async (key) => {
+              let result: any = null;
+              await runAction(async () => {
+                result = await api.testMcpEnvKey(key);
+                return `${key} check [${result.status}]: ${result.message}`;
+              }, `Tested MCP env key ${key}.`);
+              return result;
+            }}
             onSetGoogleBackend={(backend) =>
               runAction(async () => {
                 await api.setGoogleBackend(backend);
