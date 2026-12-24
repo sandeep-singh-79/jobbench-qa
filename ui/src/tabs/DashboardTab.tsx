@@ -611,6 +611,7 @@ export const DashboardTab: React.FC<Props> = ({
               <option value="mcp_server_test">mcp_server_test</option>
               <option value="mcp_call">mcp_call</option>
               <option value="mcp_policy_block">mcp_policy_block</option>
+              <option value="discovery_filter_block">discovery_filter_block</option>
             </select>
             <a
               href={`/api/telemetry/export?format=csv&source=telemetry${stepFilter ? `&step=${encodeURIComponent(stepFilter)}` : ""}`}

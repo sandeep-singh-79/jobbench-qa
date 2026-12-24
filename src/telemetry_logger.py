@@ -28,6 +28,7 @@ HIGH_VALUE_EVENTS = frozenset(
         "mcp_server_test",
         "mcp_call",
         "mcp_policy_block",
+        "discovery_filter_block",
     }
 )
 

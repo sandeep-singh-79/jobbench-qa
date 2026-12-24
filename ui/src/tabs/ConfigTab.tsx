@@ -73,6 +73,7 @@ export const ConfigTab: React.FC<Props> = ({
   const [threshold, setThreshold] = useState(7.0);
   const [maxLoops, setMaxLoops] = useState(2);
   const [dryRun, setDryRun] = useState(false);
+  const [atsDirectOnlyDiscovery, setAtsDirectOnlyDiscovery] = useState(false);
 
   // Budget guardrails state
   const [budgetEnabled, setBudgetEnabled] = useState(true);
@@ -102,6 +103,9 @@ export const ConfigTab: React.FC<Props> = ({
   const [portalAuthMode, setPortalAuthMode] = useState<
     "public" | "browser_session" | "browser_session_or_local_env"
   >("public");
+  const [portalSourceClass, setPortalSourceClass] = useState<"direct_ats" | "job_board" | "aggregator" | "other">(
+    "job_board"
+  );
   const [portalUrls, setPortalUrls] = useState("");
   const [portalRpm, setPortalRpm] = useState(12);
 
@@ -141,6 +145,7 @@ export const ConfigTab: React.FC<Props> = ({
       setThreshold(config.review_gate?.review_threshold ?? 7.0);
       setMaxLoops(config.review_gate?.max_review_loops ?? 2);
       setDryRun(Boolean(config.app?.dry_run));
+      setAtsDirectOnlyDiscovery(Boolean(config.app?.ats_direct_only_discovery));
       setBudgetEnabled(config.budget?.enabled ?? true);
       setDailyCap(config.budget?.daily_usd_cap ?? 5.0);
       setMonthlyCap(config.budget?.monthly_usd_cap ?? 50.0);
@@ -216,12 +221,14 @@ export const ConfigTab: React.FC<Props> = ({
       driver: portalDriver,
       fallback_driver: portalDriver === "bs4" ? "ego-lite" : "bs4",
       auth_mode: portalAuthMode,
+      source_class: portalSourceClass,
       search_urls: urls,
       rate_limit_rpm: portalRpm,
       enabled: true,
     });
     setPortalName("");
     setPortalUrls("");
+    setPortalSourceClass("job_board");
   };
 
   const handleMcpSubmit = async (e: React.FormEvent) => {
@@ -479,7 +486,7 @@ export const ConfigTab: React.FC<Props> = ({
             </p>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
             <label className="space-y-1">
               <span className="text-slate-400">Portal Name / Slug</span>
               <input
@@ -511,6 +518,19 @@ export const ConfigTab: React.FC<Props> = ({
                 <option value="public">public</option>
                 <option value="browser_session">browser_session</option>
                 <option value="browser_session_or_local_env">browser_session_or_local_env</option>
+              </select>
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Source Class</span>
+              <select
+                value={portalSourceClass}
+                onChange={(e) => setPortalSourceClass(e.target.value as any)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              >
+                <option value="job_board">job_board</option>
+                <option value="direct_ats">direct_ats</option>
+                <option value="aggregator">aggregator</option>
+                <option value="other">other</option>
               </select>
             </label>
           </div>
@@ -562,6 +582,9 @@ export const ConfigTab: React.FC<Props> = ({
                     {p.driver}
                   </span>
                   <span className="ml-2 text-slate-400">{p.auth_mode}</span>
+                  <span className="ml-2 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-violet-300">
+                    {p.source_class || "job_board"}
+                  </span>
                 </div>
                 {name !== "direct_ats" && (
                   <button
@@ -1214,7 +1237,7 @@ export const ConfigTab: React.FC<Props> = ({
       {/* Thresholds & Budget Editor */}
       <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-5">
         <h3 className="text-sm font-semibold text-white">Review Gate, Budget & Token Management</h3>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3 text-xs">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-4 text-xs">
           <label className="space-y-1">
             <span className="text-slate-400">Recruiter Review Threshold (/10)</span>
             <input
@@ -1239,6 +1262,14 @@ export const ConfigTab: React.FC<Props> = ({
           <label className="flex items-center gap-2 pt-5">
             <input type="checkbox" checked={dryRun} onChange={(e) => setDryRun(e.target.checked)} />
             <span className="text-slate-300">Enable Dry-Run Mock Mode</span>
+          </label>
+          <label className="flex items-center gap-2 pt-5">
+            <input
+              type="checkbox"
+              checked={atsDirectOnlyDiscovery}
+              onChange={(e) => setAtsDirectOnlyDiscovery(e.target.checked)}
+            />
+            <span className="text-slate-300">ATS/Direct-only Discovery</span>
           </label>
         </div>
 
@@ -1307,6 +1338,7 @@ export const ConfigTab: React.FC<Props> = ({
               review_threshold: threshold,
               max_review_loops: maxLoops,
               dry_run: dryRun,
+              ats_direct_only_discovery: atsDirectOnlyDiscovery,
               budget_enabled: budgetEnabled,
               daily_usd_cap: dailyCap,
               monthly_usd_cap: monthlyCap,

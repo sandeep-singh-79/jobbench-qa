@@ -313,6 +313,14 @@ def create_app(
             "master_cv_sections": master_facts.get("sections", {}),
         }
 
+    @app.delete("/api/jobs/{job_id}")
+    def api_delete_job(job_id: int) -> dict[str, Any]:
+        ctx = get_ctx()
+        deleted = ctx.db.delete_job(job_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return {"deleted": True, "job_id": job_id}
+
     @app.post("/api/jobs/discover")
     def api_discover(req: DiscoverRequest) -> dict[str, Any]:
         ctx = get_ctx()
@@ -590,6 +598,8 @@ def create_app(
         cfg = ctx.cfg
         if req.dry_run is not None:
             cfg.app.dry_run = req.dry_run
+        if req.ats_direct_only_discovery is not None:
+            cfg.app.ats_direct_only_discovery = req.ats_direct_only_discovery
         if req.review_threshold is not None:
             cfg.review_gate.review_threshold = req.review_threshold
         if req.max_review_loops is not None:
@@ -747,6 +757,7 @@ def create_app(
             driver=req.driver,
             fallback_driver=req.fallback_driver,
             auth_mode=req.auth_mode,
+            source_class=req.source_class,
             credentials_env_prefix=portal_slug.upper(),
             ego_space=f"job-ops-{portal_slug}",
             search_urls=cleaned_urls,

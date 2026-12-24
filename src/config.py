@@ -136,6 +136,7 @@ class PortalConfig(BaseModel):
     driver: str = "bs4"
     fallback_driver: str = "ego-lite"
     auth_mode: str = "public"
+    source_class: Literal["direct_ats", "job_board", "aggregator", "other"] = "job_board"
     credentials_env_prefix: str = ""
     ego_space: str = ""
     search_urls: list[str] = Field(default_factory=list)
@@ -238,6 +239,7 @@ class GoogleDriveConfig(BaseModel):
 class AppSection(BaseModel):
     name: str = "Agentic Job Ops"
     dry_run: bool = False
+    ats_direct_only_discovery: bool = False
     timezone: str = "Asia/Kolkata"
     candidate_slug: str = "Candidate_Name"
 

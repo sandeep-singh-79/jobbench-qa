@@ -837,6 +837,16 @@ class StateDB:
         with self._connect() as conn:
             conn.execute(f"UPDATE jobs SET {cols} WHERE id = ?", vals)
 
+    def delete_job(self, job_id: int) -> bool:
+        with self._connect() as conn:
+            row = conn.execute("SELECT id FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if not row:
+                return False
+            for table in ("review_loops", "token_telemetry", "batch_run_items", "step_runs"):
+                conn.execute(f"DELETE FROM {table} WHERE job_id = ?", (job_id,))
+            conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+            return True
+
     def add_review_loop(
         self,
         job_id: int,

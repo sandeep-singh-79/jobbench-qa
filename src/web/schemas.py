@@ -58,6 +58,7 @@ class BulkPhaseBRequest(BaseModel):
 
 class ConfigUpdateRequest(BaseModel):
     dry_run: bool | None = None
+    ats_direct_only_discovery: bool | None = None
     review_threshold: float | None = Field(default=None, ge=1.0, le=10.0)
     max_review_loops: int | None = Field(default=None, ge=1, le=5)
     ats_multi_req_collision: bool | None = None
@@ -107,6 +108,7 @@ class PortalUpsertRequest(BaseModel):
     driver: Literal["ego-lite", "bs4"] = "bs4"
     fallback_driver: Literal["ego-lite", "bs4"] = "ego-lite"
     auth_mode: Literal["public", "browser_session", "browser_session_or_local_env"] = "public"
+    source_class: Literal["direct_ats", "job_board", "aggregator", "other"] = "job_board"
     search_urls: list[str] = Field(default_factory=list)
     rate_limit_rpm: int = Field(default=12, ge=1, le=120)
     enabled: bool = True

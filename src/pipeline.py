@@ -421,7 +421,17 @@ def run_discover(
     mcp_scraped_jobs: list[ScrapedJob] = []
 
     if url and not jd_text:
-        p_name = portal or "direct_ats"
+        inferred_portal, _ = _extract_portal_and_url(portal or url, url)
+        p_name = inferred_portal or "direct_ats"
+        allowed, reason_code = _is_portal_allowed_for_discovery(p_name, cfg)
+        if not allowed:
+            get_subtask_logger(cfg.storage.log_file).log(
+                "discovery_filter_block",
+                step="discover",
+                status="blocked",
+                details={"portal": p_name, "reason_code": reason_code, "entrypoint": "run_discover_url"},
+            )
+            raise ValueError(f"Portal '{p_name}' blocked by ATS/direct-only discovery mode.")
         scraped = _scrape_url_with_fallback(
             cfg=cfg,
             url=url,
@@ -447,6 +457,15 @@ def run_discover(
         )
     else:
         target_portal = portal or "direct_ats"
+        allowed, reason_code = _is_portal_allowed_for_discovery(target_portal, cfg)
+        if not allowed:
+            get_subtask_logger(cfg.storage.log_file).log(
+                "discovery_filter_block",
+                step="discover",
+                status="blocked",
+                details={"portal": target_portal, "reason_code": reason_code, "entrypoint": "run_discover_search"},
+            )
+            raise ValueError(f"Portal '{target_portal}' blocked by ATS/direct-only discovery mode.")
         mcp_scraped_jobs, mcp_summary = _discover_via_mcp(
             cfg=cfg,
             portal=target_portal,
@@ -789,8 +808,39 @@ def _discover_via_mcp(
             raise RuntimeError("MCP discovery returned no jobs in fail_closed mode.")
         return [], summary
 
+    blocked_count = 0
+    filtered_jobs: list[dict[str, Any]] = []
+    for job in jobs:
+        raw_source = str(job.get("source") or "")
+        source_portal, _ = _extract_portal_and_url(raw_source or str(job.get("apply_url") or job.get("url") or ""), "")
+        allowed, reason_code = _is_portal_allowed_for_discovery(source_portal, cfg)
+        if not allowed:
+            blocked_count += 1
+            get_subtask_logger(cfg.storage.log_file).log(
+                "discovery_filter_block",
+                step="discover",
+                status="blocked",
+                details={
+                    "portal": source_portal,
+                    "reason_code": reason_code,
+                    "entrypoint": "discover_mcp_results",
+                    "server": integration.server_id,
+                    "tool": tool_name,
+                },
+            )
+            continue
+        filtered_jobs.append(job)
+
+    if not filtered_jobs:
+        summary["status"] = "portal_blocked_by_mode"
+        summary["message"] = "MCP results were blocked by ATS/direct-only discovery mode."
+        summary["blocked_by_mode"] = blocked_count
+        if integration.mode == "fail_closed":
+            raise RuntimeError("MCP discovery returned only blocked portal results in fail_closed mode.")
+        return [], summary
+
     try:
-        mapped = [_map_mcp_discovery_job(job, server_id=integration.server_id, tool_name=tool_name) for job in jobs]
+        mapped = [_map_mcp_discovery_job(job, server_id=integration.server_id, tool_name=tool_name) for job in filtered_jobs]
     except ValueError as exc:
         summary["status"] = "protocol_error"
         summary["message"] = str(exc)
@@ -799,6 +849,8 @@ def _discover_via_mcp(
         return [], summary
     summary["status"] = "ok"
     summary["job_count"] = len(mapped)
+    if blocked_count:
+        summary["blocked_by_mode"] = blocked_count
     return mapped, summary
 
 
@@ -876,9 +928,20 @@ def run_discover_batch(
     tracker_rows = drive.fetch_existing_tracker_rows()
     results: list[dict[str, Any]] = []
     logged_ids: list[int] = []
+    skipped_by_mode = 0
     for item in extracted_items:
         url_val = str(item.get("url", "") or "").strip()
         portal, url_val = _extract_portal_and_url(str(item.get("portal", "gemini_batch") or "gemini_batch"), url_val)
+        allowed, reason_code = _is_portal_allowed_for_discovery(portal, cfg)
+        if not allowed:
+            skipped_by_mode += 1
+            get_subtask_logger(cfg.storage.log_file).log(
+                "discovery_filter_block",
+                step="discover_batch",
+                status="blocked",
+                details={"portal": portal, "reason_code": reason_code, "entrypoint": "run_discover_batch"},
+            )
+            continue
         loc = str(item.get("location", "Unspecified") or "Unspecified")
         jd_sum = sanitize_untrusted_text(str(item.get("jd_summary", "") or ""))
         if not jd_sum and url_val.startswith(("http://", "https://")) and not router.dry_run:
@@ -931,11 +994,16 @@ def run_discover_batch(
         reports_res = run_log_surfaced_to_reports(cfg=cfg, db=db, drive=drive, job_ids=logged_ids)
 
     new_count = sum(1 for r in results if r["is_new"])
-    db.log_step_run("discover_batch", "ok", f"Batch processed {len(results)} jobs ({new_count} new)")
+    db.log_step_run(
+        "discover_batch",
+        "ok",
+        f"Batch processed {len(results)} jobs ({new_count} new, {skipped_by_mode} blocked by mode)",
+    )
     return {
         "processed": len(results),
         "new_imported": new_count,
         "updated": len(results) - new_count,
+        "skipped_by_mode": skipped_by_mode,
         "jobs": results,
         "reports_log": reports_res,
     }
@@ -1036,14 +1104,26 @@ def run_daily_scan(
         drive.fetch_master_prompt()
 
     tracker_rows = drive.fetch_existing_tracker_rows()
-    target_portals = [
-        (name, pcfg)
-        for name, pcfg in cfg.portals.items()
-        if pcfg.enabled and (not portal_names or name in portal_names)
-    ]
+    portal_results: list[dict[str, Any]] = []
+    target_portals: list[tuple[str, Any]] = []
+    skipped_by_mode = 0
+    for name, pcfg in cfg.portals.items():
+        if not pcfg.enabled or (portal_names and name not in portal_names):
+            continue
+        allowed, reason_code = _is_portal_allowed_for_discovery(name, cfg)
+        if not allowed:
+            skipped_by_mode += 1
+            get_subtask_logger(cfg.storage.log_file).log(
+                "discovery_filter_block",
+                step="daily_scan",
+                status="blocked",
+                details={"portal": name, "reason_code": reason_code, "entrypoint": "run_daily_scan"},
+            )
+            portal_results.append({"portal": name, "status": "blocked_by_mode", "reason": reason_code, "found": 0})
+            continue
+        target_portals.append((name, pcfg))
 
     results: list[dict[str, Any]] = []
-    portal_results: list[dict[str, Any]] = []
     logged_ids: list[int] = []
     skipped_stale = 0
     today_str = today_date_str(cfg.app.timezone)
@@ -1166,6 +1246,7 @@ def run_daily_scan(
         "new_imported": new_count,
         "updated": len(results) - new_count,
         "skipped_stale": skipped_stale,
+        "skipped_by_mode": skipped_by_mode,
         "portal_results": portal_results,
         "jobs": results,
         "reports_log": reports_res,
@@ -1702,6 +1783,29 @@ def _extract_portal_and_url(portal_raw: str, url_raw: str = "") -> tuple[str, st
     if "indeed" in portal_clean:
         return "indeed", url
     return (portal_clean[:64] or "direct_ats"), url
+
+
+def _infer_portal_source_class(portal_name: str, cfg: AppConfig) -> str:
+    slug = (portal_name or "").strip().lower()
+    if not slug:
+        return "other"
+    if slug == "direct_ats":
+        return "direct_ats"
+    p_cfg = cfg.portals.get(slug)
+    if p_cfg is not None and getattr(p_cfg, "source_class", ""):
+        return str(p_cfg.source_class)
+    if slug in {"linkedin", "naukri", "indeed", "foundit", "hirist", "wellfound", "monster"}:
+        return "job_board"
+    return "other"
+
+
+def _is_portal_allowed_for_discovery(portal_name: str, cfg: AppConfig) -> tuple[bool, str]:
+    if not cfg.app.ats_direct_only_discovery:
+        return True, "mode_off"
+    source_class = _infer_portal_source_class(portal_name, cfg)
+    if source_class == "direct_ats":
+        return True, "allowed_direct_ats"
+    return False, "portal_blocked_by_ats_direct_only_mode"
 
 
 def _sync_missing_drive_artifacts(

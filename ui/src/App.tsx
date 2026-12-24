@@ -434,6 +434,7 @@ export default function App() {
           <DiscoveryTab
             jobs={jobs}
             portals={config?.portals || {}}
+            atsDirectOnlyDiscovery={Boolean(config?.app?.ats_direct_only_discovery)}
             dailySchedule={dashboard?.daily_schedule}
             preset={discoveryPreset}
             busy={busy}

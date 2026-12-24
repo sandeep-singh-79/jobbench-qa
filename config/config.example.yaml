@@ -4,6 +4,7 @@
 app:
   name: "Agentic Job Ops"
   dry_run: false
+  ats_direct_only_discovery: false
   timezone: "Asia/Kolkata"
   candidate_slug: "Candidate_Name"       # Used for output filenames: <slug>_<Role>_<Company>.docx
 
@@ -250,6 +251,7 @@ portals:
     driver: "ego-lite"
     fallback_driver: "bs4"
     auth_mode: "browser_session_or_local_env"
+    source_class: "job_board"
     credentials_env_prefix: "LINKEDIN"
     ego_space: "job-ops-linkedin"
     search_urls:
@@ -260,6 +262,7 @@ portals:
     driver: "ego-lite"
     fallback_driver: "bs4"
     auth_mode: "browser_session_or_local_env"
+    source_class: "job_board"
     credentials_env_prefix: "NAUKRI"
     ego_space: "job-ops-naukri"
     search_urls:
@@ -270,6 +273,7 @@ portals:
     driver: "bs4"
     fallback_driver: "ego-lite"
     auth_mode: "public"
+    source_class: "job_board"
     search_urls:
       - "https://www.hirist.tech/k/test-architect-jobs"
     rate_limit_rpm: 15
@@ -278,6 +282,7 @@ portals:
     driver: "bs4"
     fallback_driver: "ego-lite"
     auth_mode: "public"
+    source_class: "job_board"
     search_urls: []
     rate_limit_rpm: 15
   indeed:
@@ -285,6 +290,7 @@ portals:
     driver: "ego-lite"
     fallback_driver: "bs4"
     auth_mode: "browser_session"
+    source_class: "job_board"
     ego_space: "job-ops-indeed"
     search_urls: []
     rate_limit_rpm: 10
@@ -293,6 +299,7 @@ portals:
     driver: "bs4"
     fallback_driver: "ego-lite"
     auth_mode: "public"
+    source_class: "direct_ats"
     multi_req_ats_platforms:
       - "oracle_recruiting_cloud"
       - "workday"

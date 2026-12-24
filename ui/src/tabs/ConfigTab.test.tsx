@@ -173,3 +173,34 @@ describe("ConfigTab MCP policies", () => {
     confirmSpy.mockRestore();
   });
 });
+
+describe("ConfigTab ATS/direct-only controls", () => {
+  it("submits ats_direct_only_discovery in thresholds payload", async () => {
+    const user = userEvent.setup();
+    const onSaveThresholds = vi.fn(async () => {});
+    renderConfigTab({ onSaveThresholds });
+
+    await user.click(screen.getByRole("checkbox", { name: /ATS\/Direct-only Discovery/i }));
+    await user.click(screen.getByRole("button", { name: /Save Controls to config\.yaml/i }));
+
+    await waitFor(() => expect(onSaveThresholds).toHaveBeenCalledTimes(1));
+    const firstCall = (onSaveThresholds.mock.calls as unknown as Array<Array<unknown>>)[0];
+    const payload = (firstCall?.[0] ?? {}) as Record<string, unknown>;
+    expect(payload.ats_direct_only_discovery).toBe(true);
+  });
+
+  it("submits portal source_class in upsert payload", async () => {
+    const user = userEvent.setup();
+    const onUpsertPortal = vi.fn(async () => {});
+    renderConfigTab({ onUpsertPortal });
+
+    await user.type(screen.getByPlaceholderText("instahyre"), "custom-ats");
+    await user.selectOptions(screen.getByLabelText("Source Class"), "direct_ats");
+    await user.click(screen.getByRole("button", { name: /Add \/ Update Portal/i }));
+
+    await waitFor(() => expect(onUpsertPortal).toHaveBeenCalledTimes(1));
+    const firstCall = (onUpsertPortal.mock.calls as unknown as Array<Array<unknown>>)[0];
+    const payload = (firstCall?.[0] ?? {}) as Record<string, unknown>;
+    expect(payload.source_class).toBe("direct_ats");
+  });
+});

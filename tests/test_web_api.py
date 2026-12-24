@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import stat
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -99,12 +100,14 @@ def test_in_app_credentials_and_dynamic_portals(tmp_path: Path):
             "driver": "bs4",
             "fallback_driver": "ego-lite",
             "auth_mode": "browser_session_or_local_env",
+            "source_class": "aggregator",
             "search_urls": ["https://www.instahyre.com/search-jobs/"],
             "rate_limit_rpm": 10,
         },
     )
     assert add_res.status_code == 200
     assert "instahyre" in add_res.json()["config"]["portals"]
+    assert add_res.json()["config"]["portals"]["instahyre"]["source_class"] == "aggregator"
 
     # Reject SSRF / non-http URLs when adding portals
     bad_portal = client.post(
@@ -924,6 +927,202 @@ def test_discover_persists_all_mcp_jobs_in_response_batch(tmp_path: Path):
     assert len(body.get("additional_job_ids", [])) == 1
     jobs = client.get("/api/jobs").json().get("jobs", [])
     assert len(jobs) >= 2
+
+
+def test_discover_blocks_job_board_when_ats_direct_only_enabled(tmp_path: Path):
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.app.ats_direct_only_discovery = True
+    cfg_copy = tmp_path / "config_ats_only.yaml"
+    cfg_copy.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    app = create_app(config_path=cfg_copy, dry_run=True, db_path_override=tmp_path / "ats_only.db")
+    client = TestClient(app)
+    res = client.post(
+        "/api/jobs/discover",
+        json={"portal": "linkedin", "url": "https://www.linkedin.com/jobs/view/1234567890"},
+    )
+    assert res.status_code == 400
+    assert "blocked by ATS/direct-only discovery mode" in res.text
+    telem = client.get("/api/telemetry?event=discovery_filter_block").json()
+    assert any(
+        evt.get("details", {}).get("reason_code") == "portal_blocked_by_ats_direct_only_mode"
+        for evt in telem.get("events", [])
+    )
+
+
+def test_daily_scan_filters_non_direct_portals_when_ats_direct_only_enabled(tmp_path: Path):
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.app.ats_direct_only_discovery = True
+    cfg_copy = tmp_path / "config_ats_daily.yaml"
+    cfg_copy.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    app = create_app(config_path=cfg_copy, dry_run=True, db_path_override=tmp_path / "ats_daily.db")
+    client = TestClient(app)
+    res = client.post(
+        "/api/pipeline/daily-scan",
+        json={"portals": ["linkedin", "direct_ats"], "max_per_portal": 1},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body.get("skipped_by_mode", 0) >= 1
+    portal_results = body.get("portal_results", [])
+    assert any(p.get("portal") == "linkedin" and p.get("status") == "blocked_by_mode" for p in portal_results)
+    assert any(p.get("portal") == "direct_ats" for p in portal_results)
+
+
+def test_discover_batch_filters_job_board_when_ats_direct_only_enabled(tmp_path: Path):
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    cfg.app.ats_direct_only_discovery = True
+    cfg_copy = tmp_path / "config_ats_batch.yaml"
+    cfg_copy.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    app = create_app(config_path=cfg_copy, dry_run=True, db_path_override=tmp_path / "ats_batch.db")
+    client = TestClient(app)
+    raw = """
+| Company | Title | Portal | Link |
+|---|---|---|---|
+| Foo Corp | QA Lead | linkedin | https://www.linkedin.com/jobs/view/123 |
+| Bar Corp | Test Architect | direct_ats | https://careers.example.com/jobs/42 |
+"""
+    res = client.post("/api/jobs/discover-batch", json={"raw_findings": raw, "log_to_reports": False})
+    assert res.status_code == 200
+    body = res.json()
+    assert body.get("processed") == 1
+    assert body.get("skipped_by_mode") == 1
+    telem = client.get("/api/telemetry?event=discovery_filter_block").json()
+    assert any(evt.get("step") == "discover_batch" for evt in telem.get("events", []))
+
+
+def test_config_thresholds_roundtrip_ats_direct_only_toggle(tmp_path: Path):
+    cfg_copy = tmp_path / "config.yaml"
+    cfg_copy.write_text(EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+    app = create_app(config_path=cfg_copy, dry_run=True, db_path_override=tmp_path / "cfg_roundtrip.db")
+    client = TestClient(app)
+    put_res = client.put("/api/config/thresholds", json={"ats_direct_only_discovery": True})
+    assert put_res.status_code == 200
+    assert put_res.json()["app"]["ats_direct_only_discovery"] is True
+    get_res = client.get("/api/config")
+    assert get_res.status_code == 200
+    assert get_res.json()["app"]["ats_direct_only_discovery"] is True
+
+
+def test_delete_job_endpoint_cleans_up_validation_artifacts(tmp_path: Path):
+    app = create_app(
+        config_path=EXAMPLE_CONFIG_PATH,
+        dry_run=True,
+        db_path_override=tmp_path / "job_cleanup.db",
+    )
+    client = TestClient(app)
+    discover = client.post(
+        "/api/jobs/discover",
+        json={
+            "portal": "direct_ats",
+            "url": "https://boards.greenhouse.io/example/jobs/cleanup-check",
+        },
+    )
+    assert discover.status_code == 200
+    job_id = int(discover.json()["job_id"])
+
+    delete_res = client.delete(f"/api/jobs/{job_id}")
+    assert delete_res.status_code == 200
+    assert delete_res.json() == {"deleted": True, "job_id": job_id}
+
+    not_found = client.get(f"/api/jobs/{job_id}")
+    assert not_found.status_code == 404
+    jobs = client.get("/api/jobs").json().get("jobs", [])
+    assert all(int(j.get("id", 0)) != job_id for j in jobs)
+
+    conn = sqlite3.connect(tmp_path / "job_cleanup.db")
+    try:
+        for table in ("jobs", "review_loops", "token_telemetry", "batch_run_items", "step_runs"):
+            query = (
+                "SELECT COUNT(*) FROM jobs WHERE id = ?"
+                if table == "jobs"
+                else f"SELECT COUNT(*) FROM {table} WHERE job_id = ?"
+            )
+            count = conn.execute(query, (job_id,)).fetchone()[0]
+            assert count == 0
+    finally:
+        conn.close()
+
+
+def test_delete_job_endpoint_returns_404_for_missing_job(tmp_path: Path):
+    app = create_app(
+        config_path=EXAMPLE_CONFIG_PATH,
+        dry_run=True,
+        db_path_override=tmp_path / "job_cleanup_missing.db",
+    )
+    client = TestClient(app)
+    res = client.delete("/api/jobs/999999")
+    assert res.status_code == 404
+    assert res.json() == {"detail": "Job not found"}
+
+
+def test_discover_mcp_filters_job_board_results_when_ats_direct_only_enabled(tmp_path: Path):
+    cfg = load_config(EXAMPLE_CONFIG_PATH)
+    mcp_stub = tmp_path / "mcp_discover_ats_filter.py"
+    mcp_stub.write_text(
+        (
+            "import json\n"
+            "import sys\n"
+            "while True:\n"
+            "    line = sys.stdin.readline()\n"
+            "    if not line:\n"
+            "        break\n"
+            "    msg = json.loads(line)\n"
+            "    method = msg.get('method')\n"
+            "    req_id = msg.get('id')\n"
+            "    if method == 'initialize':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'protocolVersion':'2025-12-11','capabilities':{'tools':{}},'serverInfo':{'name':'stub','version':'0.1.0'}}}\n"
+            "    elif method == 'tools/list':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'tools':[{'name':'find_jobs'}]}}\n"
+            "    elif method == 'tools/call':\n"
+            "        out={'jsonrpc':'2.0','id':req_id,'result':{'jobs':[\n"
+            "            {'title':'Blocked Job','company':'Blocked Co','apply_url':'https://www.linkedin.com/jobs/view/1','location':'Remote','source':'linkedin'},\n"
+            "            {'title':'Allowed Job','company':'Allowed Co','apply_url':'https://careers.allowed.example/jobs/2','location':'Remote','source':'direct_ats'}\n"
+            "        ]}}\n"
+            "    else:\n"
+            "        continue\n"
+            "    sys.stdout.write(json.dumps(out)+'\\n')\n"
+            "    sys.stdout.flush()\n"
+        ),
+        encoding="utf-8",
+    )
+    cfg.app.ats_direct_only_discovery = True
+    cfg.mcp_servers["bjs"] = MCPServerConfig(
+        enabled=True,
+        command=sys.executable,
+        args=[str(mcp_stub)],
+        allowed_roles=["job-discovery-triage"],
+        allowed_phases=["discover"],
+        allowed_tools=["find_jobs"],
+    )
+    cfg.mcp_integration.enabled = True
+    cfg.mcp_integration.mode = "best_effort"
+    cfg.mcp_integration.server_id = "bjs"
+    cfg.mcp_integration.preferred_tool = "find_jobs"
+    cfg_copy = tmp_path / "config_mcp_ats_filter.yaml"
+    cfg_copy.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+    app = create_app(config_path=cfg_copy, dry_run=True, db_path_override=tmp_path / "mcp_ats_filter.db")
+    client = TestClient(app)
+
+    res = client.post("/api/jobs/discover", json={"portal": "direct_ats"})
+    assert res.status_code == 200
+    body = res.json()
+    assert str(body.get("discovery_source", "")).startswith("mcp:")
+    assert body.get("mcp_run", {}).get("status") == "ok"
+    assert body.get("mcp_run", {}).get("job_count") == 1
+    assert body.get("mcp_run", {}).get("blocked_by_mode") == 1
+
+    jobs = client.get("/api/jobs").json().get("jobs", [])
+    assert len(jobs) == 1
+    assert "allowed.example" in str(jobs[0].get("url", ""))
+    assert "linkedin.com" not in str(jobs[0].get("url", ""))
+
+    telem = client.get("/api/telemetry?event=discovery_filter_block").json()
+    assert any(
+        evt.get("step") == "discover"
+        and evt.get("details", {}).get("entrypoint") == "discover_mcp_results"
+        and evt.get("details", {}).get("reason_code") == "portal_blocked_by_ats_direct_only_mode"
+        for evt in telem.get("events", [])
+    )
 
 
 def test_discover_mcp_reliability_baseline(tmp_path: Path):

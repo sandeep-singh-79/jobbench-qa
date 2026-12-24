@@ -22,6 +22,7 @@ import { SegmentedToggle } from "../components/SegmentedToggle";
 interface Props {
   jobs: JobRecord[];
   portals: Record<string, any>;
+  atsDirectOnlyDiscovery?: boolean;
   dailySchedule?: { lookback_hours?: number; window_label?: string };
   preset?: {
     bucket?: "open" | "applied" | "discarded";
@@ -46,6 +47,7 @@ const isSafeHttpUrl = (u?: string): boolean => Boolean(u && /^https?:\/\//i.test
 export const DiscoveryTab: React.FC<Props> = ({
   jobs,
   portals,
+  atsDirectOnlyDiscovery = false,
   dailySchedule,
   preset,
   onDiscover,
@@ -343,6 +345,12 @@ export const DiscoveryTab: React.FC<Props> = ({
             Active Lookback Window:{" "}
             <span className="rounded bg-indigo-950 px-2 py-0.5 font-mono text-indigo-300">
               {dailySchedule?.window_label || "Auto (72h Mon / 48h Tue–Fri)"}
+            </span>
+          </div>
+          <div className="text-slate-400">
+            Discovery Mode:{" "}
+            <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-slate-200">
+              {atsDirectOnlyDiscovery ? "ATS/Direct Only" : "All Portals"}
             </span>
           </div>
         </div>
