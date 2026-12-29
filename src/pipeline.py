@@ -48,7 +48,7 @@ from src.scrapers.base import (
 )
 from src.scrapers.bs4_scraper import Bs4Scraper
 from src.scrapers.ego_lite import EgoLiteScraper
-from src.state_db import StateDB, _extract_date_iso, make_dedup_key, today_date_str
+from src.state_db import StateDB, _bucket_status, _extract_date_iso, make_dedup_key, today_date_str
 from src.telemetry_logger import get_subtask_logger
 
 PHASE_B_ELIGIBLE_STATUSES = frozenset({"approved", "drafted", "review_failed", "ready_to_sync"})
@@ -74,7 +74,12 @@ def build_runtime(
     cfg = load_config(config_path, env_path=env_path_override)
     if dry_run:
         cfg.app.dry_run = True
-    db = StateDB(db_path_override or resolve_path(cfg.storage.db_path))
+    db_path = db_path_override
+    if db_path is None:
+        db_path = resolve_path(cfg.storage.db_path)
+        if cfg.app.dry_run:
+            db_path = db_path.with_name(f"{db_path.stem}.dryrun{db_path.suffix}")
+    db = StateDB(db_path)
     router = LLMRouter(cfg, db=db, dry_run=cfg.app.dry_run, env_path=env_path_override)
     drive = GoogleDriveClient(cfg, dry_run=cfg.app.dry_run, env_path=env_path_override)
     return RuntimeContext(cfg=cfg, db=db, router=router, drive=drive)
@@ -1923,6 +1928,7 @@ def run_pull(
 
     imported = 0
     updated = 0
+    conflicts: list[dict[str, str]] = []
 
     for row in tracker_rows:
         title = sanitize_untrusted_text(row.get("Job Title", ""))
@@ -1960,7 +1966,12 @@ def run_pull(
                 "archetype": choose_archetype({"title": title, "jd_text": notes}, cfg.candidate.archetypes),
             }
         )
-        if applied_date:
+        saved = db.get_job(jid) or {}
+        if saved.get("local_decision_at"):
+            db.update_job_fields(jid, tracker_synced=1)
+            if _bucket_status(saved["status"]) != _bucket_status(status):
+                conflicts.append({"company": company, "title": title, "app": saved["status"], "sheet": status})
+        elif applied_date:
             db.update_job_fields(jid, status=status, tracker_synced=1, applied_date=applied_date)
         else:
             db.update_job_fields(jid, status=status, tracker_synced=1)
@@ -2026,6 +2037,13 @@ def run_pull(
         if is_new:
             imported += 1
 
+    for c in conflicts:
+        db.log_step_run(
+            "pull",
+            "conflict",
+            f"{c['company']} / {c['title']}: kept app status '{c['app']}', sheet says '{c['sheet']}'",
+        )
+
     artifacts_synced = _sync_missing_drive_artifacts(cfg=cfg, db=db, drive=drive)
 
     db.log_step_run(
@@ -2037,6 +2055,7 @@ def run_pull(
         "imported": imported,
         "updated": updated,
         "merged_duplicates": merged_duplicates,
+        "conflicts": conflicts,
         "artifacts_synced": artifacts_synced,
         "tracker_rows_read": len(tracker_rows),
         "report_rows_read": len(report_rows),

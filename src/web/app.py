@@ -73,6 +73,7 @@ from src.pipeline import (
 )
 from src.scrapers.base import validate_scrape_target
 from src.scrapers.ego_lite import EgoLiteScraper
+from src.state_db import utc_now_iso
 from src.telemetry_logger import get_subtask_logger, serialize_records
 from src.vault import (
     VaultLockedError,
@@ -422,7 +423,7 @@ def create_app(
             "mark_applied": "applied",
         }
         new_status = mapping[req.action]
-        ctx.db.update_job_fields(job_id, status=new_status)
+        ctx.db.update_job_fields(job_id, status=new_status, local_decision_at=utc_now_iso())
         ctx.db.log_step_run("decision", "ok", f"Human action: {req.action} -> {new_status}", job_id=job_id)
         sync_res = None
         if req.action == "mark_applied" and job.get("cv_path") and job.get("cover_letter_path"):
@@ -504,6 +505,8 @@ def create_app(
     @app.post("/api/pipeline/run-full")
     def api_run_full(req: DiscoverRequest) -> dict[str, Any]:
         ctx = get_ctx()
+        if not ctx.cfg.app.dry_run:
+            raise HTTPException(status_code=403, detail="run-full auto-approves jobs and is allowed only in dry-run mode.")
         try:
             disc = run_discover(
                 cfg=ctx.cfg,

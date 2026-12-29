@@ -770,13 +770,15 @@ class GoogleDriveClient:
         }
         raw_status = str(job.get("status", "ready_to_sync"))
         app_status = status_map.get(raw_status, raw_status)
+        applied_iso = _extract_date_iso(str(job.get("applied_date") or ""))
+        row_date = applied_iso if app_status == "Applied" and applied_iso else today_date_str()
         return [
             sanitize_sheet_cell(job.get("title", "")),
             sanitize_sheet_cell(job.get("company", "")),
             sanitize_sheet_cell(f"{job.get('location', '')} ({job.get('work_mode', '')})"),
             sanitize_sheet_cell(f"{job.get('portal', '')} ({job.get('url', '')})"),
             sanitize_sheet_cell(app_status),
-            format_report_tab_name(today_date_str()),
+            format_report_tab_name(row_date),
             sanitize_sheet_cell(f"Fit {job.get('fit_score', 0)}/10 | {drive_folder_path}"),
             "Submit application with tailored CV & Cover Letter." if app_status != "Applied" else "Application submitted; monitor for screening callback.",
         ]
@@ -887,15 +889,20 @@ class GoogleDriveClient:
         )
         if match is not None:
             row_num, matched_row = match
-            # Preserve existing key labels so cross-tab FILTER() lookups remain aligned
-            write_row = list(row_values)
-            if len(matched_row) > idx_a and str(matched_row[idx_a]).strip():
-                write_row[idx_a] = str(matched_row[idx_a])
-            if len(matched_row) > idx_b and str(matched_row[idx_b]).strip():
-                write_row[idx_b] = str(matched_row[idx_b])
-            target_range = f"'{tab_name}'!{start_col}{row_num}:{end_col}{row_num}"
-            self._batch_sheet_op(sheet_id, "write", target_range, write_row)
-            return f"updated:{target_range}"
+            # Existing rows hold hand-written notes and dates: change the status cell only,
+            # and stamp the date when the row newly becomes Applied.
+            status_idx, date_idx = 4, 5
+            old_status = str(matched_row[status_idx]).strip() if len(matched_row) > status_idx else ""
+            new_status = row_values[status_idx]
+            if old_status.lower() == new_status.lower():
+                return f"unchanged:'{tab_name}'!{start_col}{row_num}"
+            cells = [(status_idx, new_status)]
+            if new_status == "Applied":
+                cells.append((date_idx, row_values[date_idx]))
+            for idx, value in cells:
+                cell = f"'{tab_name}'!{chr(ord(start_col) + idx)}{row_num}"
+                self._batch_sheet_op(sheet_id, "write", cell, [value])
+            return f"updated:'{tab_name}'!{chr(ord(start_col) + status_idx)}{row_num}"
 
         append_range = f"'{tab_name}'!{start_col}{header_row_num}:{end_col}1000"
         self._batch_sheet_op(sheet_id, "append", append_range, row_values)
@@ -1005,15 +1012,8 @@ class GoogleDriveClient:
         for cols_ah in prepared:
             match = self._find_matching_sheet_row(existing_daily, 1, (0, 1), cols_ah[0], cols_ah[1])
             if match is not None:
-                matched_row_num, matched_row = match
-                write_cols = list(cols_ah)
-                if len(matched_row) > 0 and str(matched_row[0]).strip():
-                    write_cols[0] = str(matched_row[0])
-                if len(matched_row) > 1 and str(matched_row[1]).strip():
-                    write_cols[1] = str(matched_row[1])
-                rng = f"'{tab_name}'!A{matched_row_num}:H{matched_row_num}"
-                ops.append({"op": "write", "range": rng, "data": [write_cols]})
-                actions.append(f"updated:{rng}")
+                # Already logged today: keep the row as it is (status comes from the col I formula).
+                actions.append(f"kept:'{tab_name}'!A{match[0]}:H{match[0]}")
             else:
                 formula_row = next_row
                 next_row += 1

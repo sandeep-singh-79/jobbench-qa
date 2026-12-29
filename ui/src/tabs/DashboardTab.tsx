@@ -139,13 +139,15 @@ export const DashboardTab: React.FC<Props> = ({
           >
             <Play className="h-3.5 w-3.5" /> Run Phase A Discovery
           </button>
-          <button
-            onClick={onRunFullSample}
-            disabled={busy}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
-          >
-            <Sparkles className="h-3.5 w-3.5" /> Run Full Pipeline (Sample)
-          </button>
+          {dashboard.dry_run && (
+            <button
+              onClick={onRunFullSample}
+              disabled={busy}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+            >
+              <Sparkles className="h-3.5 w-3.5" /> Run Demo (Dry Run)
+            </button>
+          )}
         </div>
       </div>
 

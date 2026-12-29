@@ -332,6 +332,16 @@ class StateDB:
                 conn.execute("ALTER TABLE jobs ADD COLUMN discovery_source TEXT DEFAULT 'native';")
             if "mcp_run_json" not in job_cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN mcp_run_json TEXT DEFAULT '{}';")
+            if "local_decision_at" not in job_cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN local_decision_at TEXT DEFAULT '';")
+                # Protect decisions made before this column existed.
+                conn.execute(
+                    """
+                    UPDATE jobs SET local_decision_at = COALESCE(
+                        (SELECT MAX(s.created_at) FROM step_runs s
+                         WHERE s.job_id = jobs.id AND s.step = 'decision'), '')
+                    """
+                )
             self._backfill_applied_dates(conn)
             cols = {
                 row["name"]
@@ -473,7 +483,11 @@ class StateDB:
                 else:
                     best_jd = existing_jd
                     best_jd_hash = str(ex.get("jd_hash") or "")
-                best_status = status_val if has_status else str(ex.get("status") or "discovered")
+                decided = bool(ex.get("local_decision_at"))
+                if decided:
+                    payload = {k: v for k, v in payload.items() if k != "verdict"}
+                    applied_date = ""
+                best_status = status_val if has_status and not decided else str(ex.get("status") or "discovered")
                 best_arch = str(payload.get("archetype") or "").strip() or str(ex.get("archetype") or "")
 
                 new_key = str(ex["dedup_key"])
@@ -682,7 +696,12 @@ class StateDB:
                     best_jd_hash = hashlib.sha256(best_jd.encode("utf-8")).hexdigest()[:16] if best_jd else ""
                     best_applied_date = next((str(r["applied_date"]) for r in cluster if str(r.get("applied_date") or "").strip()), "")
 
-                    if any(str(r.get("status") or "") == "applied" for r in cluster):
+                    decided_rows = [r for r in cluster if r.get("local_decision_at")]
+                    latest_decision = max(decided_rows, key=lambda r: str(r["local_decision_at"]), default=None)
+                    if latest_decision is not None:
+                        best_status = str(latest_decision["status"])
+                        best_verdict = str(latest_decision["verdict"])
+                    elif any(str(r.get("status") or "") == "applied" for r in cluster):
                         best_status = "applied"
                         best_verdict = next((str(r["verdict"]) for r in cluster if str(r.get("status") or "") == "applied"), str(survivor.get("verdict") or "Apply (High Priority)"))
                     elif latest_tracker is not None:
@@ -693,6 +712,11 @@ class StateDB:
                         best_verdict = str(newest["verdict"])
 
                     sid = int(survivor["id"])
+                    if latest_decision is not None:
+                        conn.execute(
+                            "UPDATE jobs SET local_decision_at = ? WHERE id = ?",
+                            (latest_decision["local_decision_at"], sid),
+                        )
                     for loser in losers:
                         lid = int(loser["id"])
                         for tbl in ("review_loops", "token_telemetry", "batch_run_items", "step_runs"):

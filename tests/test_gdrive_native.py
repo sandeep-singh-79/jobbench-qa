@@ -11,13 +11,31 @@ from src.config import EXAMPLE_CONFIG_PATH, REPO_ROOT, load_config
 from src.gdrive_client import GoogleDriveClient, format_report_tab_name, sanitize_sheet_cell
 from src.llm_router import LLMRouter
 from src.pipeline import run_generate, run_pull, run_review, run_sync
-from src.state_db import StateDB
+from src.state_db import StateDB, today_date_str
 from src.web.app import create_app
 
 
 def test_format_report_tab_name():
     assert format_report_tab_name("2026-12-14") == "Dec 14, 2026"
     assert format_report_tab_name("2026-12-04") == "Dec 4, 2026"
+
+
+def test_build_tracker_row_applied_unparseable_date_falls_back_to_today():
+    row = GoogleDriveClient._build_tracker_row(
+        {
+            "title": "Principal QA Architect",
+            "company": "Crewlia",
+            "location": "Remote",
+            "work_mode": "Remote",
+            "portal": "direct_ats",
+            "url": "https://careers.example/jobs/1",
+            "status": "applied",
+            "applied_date": "TBD",
+            "fit_score": 8.8,
+        },
+        "job_applications/2026-12-18/Crewlia/",
+    )
+    assert row[5] == format_report_tab_name(today_date_str())
 
 
 def test_sanitize_sheet_cell_blocks_formula_injection():
@@ -449,11 +467,11 @@ def test_sheet_row_matching_ignores_parentheticals_and_guards_reqs(tmp_path: Pat
         },
         "job_applications/2026-12-14/Synchrony/",
     )
-    assert res_sync["tracker_sync_action"] == "updated:'Tracker Sync'!A2:H2"
-    assert res_sync["daily_action"].startswith("updated:")
-    assert batch_ops[0]["data"][0][0] == "AVP, Quality Engineering (QE) Automation Architect"
-    assert batch_ops[0]["data"][0][1] == "Synchrony (Synchrony International Services)"
-    assert batch_ops[0]["data"][0][4] == "Applied"
+    assert res_sync["tracker_sync_action"] == "updated:'Tracker Sync'!E2"
+    assert res_sync["daily_action"].startswith("kept:")
+    # Only the status cell changes; hand-written title, company, notes and dates stay as they were.
+    assert batch_ops[0]["range"] == "'Tracker Sync'!E2"
+    assert batch_ops[0]["data"] == [["Applied"]]
 
     # Distinct Req ID on same base company & title must NOT overwrite existing row
     res_other_req = drive.sync_reports_workbook(
