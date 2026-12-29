@@ -2,7 +2,7 @@
 # Copy to config/config.yaml (gitignored) and populate secrets/IDs in .env
 
 app:
-  name: "Agentic Job Ops"
+  name: "Jobboard QA"
   dry_run: false
   ats_direct_only_discovery: false
   timezone: "Asia/Kolkata"

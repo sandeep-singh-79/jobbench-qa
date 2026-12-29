@@ -1,4 +1,4 @@
-"""Standalone Python 3.12+ CLI for Agentic Job Ops."""
+"""Standalone Python 3.12+ CLI for Jobboard QA."""
 
 from __future__ import annotations
 
@@ -376,7 +376,7 @@ def ui(
     from src.web.app import create_app
 
     fastapi_app = create_app(config_path=config_path, dry_run=dry_run)
-    console.print(f"[green]Launching Agentic Job Ops Dashboard:[/green] http://{host}:{port}")
+    console.print(f"[green]Launching Jobboard QA Dashboard:[/green] http://{host}:{port}")
     uvicorn.run(fastapi_app, host=host, port=port, log_level="info")
 
 

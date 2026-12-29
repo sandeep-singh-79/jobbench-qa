@@ -268,7 +268,7 @@ export default function App() {
       <header className="border-b border-slate-800 bg-slate-900/90 backdrop-blur">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-6 py-4">
           <div>
-            <h1 className="text-lg font-bold tracking-tight text-white">Hermes Agentic Job Ops</h1>
+            <h1 className="text-lg font-bold tracking-tight text-white">{config?.app?.name || "Jobboard QA"}</h1>
             <p className="text-xs text-slate-400">
               Cross-CLI Pipeline Console • Worker + Frontier Advisor • Least-Privilege Enforced
             </p>

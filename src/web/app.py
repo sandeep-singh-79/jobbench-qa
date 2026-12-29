@@ -110,7 +110,7 @@ def create_app(
     db_path_override: Path | None = None,
     env_path_override: Path | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="Agentic Job Ops Dashboard", version="0.1.0")
+    app = FastAPI(title="Jobboard QA Dashboard", version="0.1.0")
     app.add_middleware(
         TrustedHostMiddleware,
         allowed_hosts=["127.0.0.1", "localhost", "testserver"],
@@ -1034,7 +1034,7 @@ def create_app(
         @app.get("/")
         def fallback_root() -> HTMLResponse:
             return HTMLResponse(
-                "<html><body><h2>Agentic Job Ops API Running</h2>"
+                "<html><body><h2>Jobboard QA API Running</h2>"
                 "<p>Build the frontend with <code>cd ui && npm install && npm run build</code>.</p>"
                 "</body></html>"
             )

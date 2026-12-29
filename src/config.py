@@ -237,7 +237,7 @@ class GoogleDriveConfig(BaseModel):
 
 
 class AppSection(BaseModel):
-    name: str = "Agentic Job Ops"
+    name: str = "Jobboard QA"
     dry_run: bool = False
     ats_direct_only_discovery: bool = False
     timezone: str = "Asia/Kolkata"
